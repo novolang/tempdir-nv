@@ -1,7 +1,5 @@
 // tmpclean.nv — the recursive removal, planned before it is performed.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE STANDARD LIBRARY HAS NO RECURSIVE DELETE.  `fs.delete` removes a
 // file or an EMPTY directory, so a temporary-directory package has to
 // write the walk itself, and that walk is the most dangerous function
@@ -88,6 +86,108 @@ pub struct TmpFailure
     // left the root.
     why: tmproot.TmpError
 
+// ── private helpers ──────────────────────────────────────────────────
+//
+// The walk and the small predicates the published functions are made
+// of.  Private because they are the two halves of one decision: what
+// the walk records, and what a plan is said to prove.
+
+// `parent/name` with exactly one separator.  The caller's `parent` is
+// a directory the walk already holds, and `name` came off
+// `fs.read_dir`, so it is a single component by construction.
+fn child_of(parent: Str, name: Str) -> Str []
+    if str.ends_with(parent, "/")
+        parent + name
+    else
+        parent + "/" + name
+
+// The word a plan renders for one kind.
+fn kind_word(k: TmpEntryKind) -> Str []
+    match k
+        TmpEntryFile    => "file"
+        TmpEntryDir     => "dir"
+        TmpEntrySymlink => "link"
+
+// Whether the entry depths never increase: the order `remove_planned`
+// performs, and the only one in which a directory is removed after the
+// things inside it.
+fn in_order(plan: [TmpEntry]) -> Bool []
+    var previous = -1
+    var ok = true
+    for e in plan
+        if previous >= 0 and e.depth > previous
+            ok = false
+        previous = e.depth
+    ok
+
+// Append `path`, and everything under it, to `out` — deepest first,
+// stopping the descent at `limit` levels.
+//
+// The link test comes FIRST: `fs.is_file` and `fs.is_dir` both follow a
+// symbolic link, so a link that points at a directory would otherwise
+// be walked into, which is the one thing this module promises never to
+// do.  A path that is neither a link, a directory nor anything that
+// exists yet is left out of the plan entirely.
+fn walk(path: Str, depth: Int, limit: Int, var out: [TmpEntry]) [fs]
+    if fs.is_symlink(path)
+        list.push(out, TmpEntry { path: path, kind: TmpEntrySymlink, depth: depth })
+    elif fs.is_dir(path)
+        if depth < limit
+            for name in fs.read_dir(path)
+                walk(child_of(path, name), depth + 1, limit, var out)
+        list.push(out, TmpEntry { path: path, kind: TmpEntryDir, depth: depth })
+    elif fs.exists(path)
+        list.push(out, TmpEntry { path: path, kind: TmpEntryFile, depth: depth })
+
+// The `; first failure: …` tail of `report_line`, or `""` when the
+// report is clean.
+//
+// A loop rather than a `match` arm, because a `+` join written inside a
+// match arm leaks a cell whether or not the arm runs; the filing is
+// `language/a-join-in-a-match-arm-is-leaked-even-when-the-arm-is-not-taken`.
+fn first_failure_tail(rep: TmpRemoveReport) -> Str []
+    var tail = ""
+    for f in rep.failed
+        if str.is_empty(tail)
+            tail = "; first failure: " + f.why.message()
+    tail
+
+// `root` as the filesystem resolves it, or as written when it cannot be
+// resolved.
+//
+// A root a caller wrote may itself pass through a link — `/tmp` on a
+// machine where it is one, or a scratch directory reached through a
+// symlink — and a comparison of resolved paths against an unresolved
+// root would refuse everything under it.  Resolving the root once and
+// the entries against it is the only pairing that means anything.
+fn resolved_root(r: tmproot.TmpRoot) -> Str [fs]
+    let written = tmproot.root_path(r)
+    fs.realpath(written) ?? written
+
+// Whether `path` stays under `base` once the directory it sits in is
+// resolved — the check that makes lexical containment mean something.
+//
+// `tmproot.contains` compares one string against another, so a path
+// that is textually inside the root and reaches out through a symbolic
+// link in the middle of it passes that test.  There is no `..` in a
+// path this package builds, so the only way a contained spelling can
+// name something outside is a link, and this is that case: resolve the
+// PARENT (a link at the final component is not an escape — it is what
+// the removal unlinks) and compare the result.  `base` is the root
+// already resolved by the caller, so a plan of a thousand entries pays
+// for one realpath of the root and not a thousand.
+//
+// A path whose parent does not exist answers true: nothing under a
+// directory that is not there can be deleted, `fs.delete` fails on it,
+// and a removal that reports that failure has reported the truth.
+fn settles_under(base: Str, path: Str) -> Bool [fs]
+    let real = fs.realpath(tmproot.parent_name(path)) ?? ""
+    if str.is_empty(real)
+        true
+    else
+        tmproot.contains(tmproot.root_unchecked(base),
+                         real + "/" + tmproot.base_name(path))
+
 // Plan the removal of `path`, which must be under `root`.
 //
 // The walk reads directories and stats entries; it removes nothing.
@@ -95,9 +195,19 @@ pub struct TmpFailure
 // the order `remove_planned` performs and the order `fs.delete`
 // requires.
 //
-// `TmpOutsideRoot` when `path` is not under `root`.  An absent `path`
-// is not an error: the plan is empty, because a teardown that runs
-// twice should be quiet the second time.
+// `TmpOutsideRoot` when `path` is not under `root` — and that is two
+// questions, not one.  The spelling is compared first: a sibling, a
+// path that climbs out with `..`, a relative path, all refused without
+// touching the filesystem.  Then, for a path that is spelled inside, the
+// directory it sits in is RESOLVED: a symbolic link in the middle of a
+// contained path — `<root>/link/victim`, where `link` points at `/etc` —
+// is the one way a contained spelling names something outside, and it is
+// refused here rather than walked.  A link at the final component is not
+// a refusal: the walk records it as `TmpEntrySymlink` and the removal
+// unlinks it.
+//
+// An absent `path` is not an error: the plan is empty, because a
+// teardown that runs twice should be quiet the second time.
 //
 // ```novo
 // use tmproot
@@ -111,7 +221,7 @@ pub struct TmpFailure
 //         Err(e)   => println(e.message())
 // ```
 pub fn plan_removal(root: tmproot.TmpRoot, path: Str) -> Result<[TmpEntry], tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpclean.plan_removal")
+    plan_removal_to_depth(root, path, default_depth_limit())
 
 // Plan the removal, stopping the walk at `max_depth` below the root.
 //
@@ -133,14 +243,30 @@ pub fn plan_removal(root: tmproot.TmpRoot, path: Str) -> Result<[TmpEntry], tmpr
 // ```
 pub fn plan_removal_to_depth(root: tmproot.TmpRoot, path: Str,
                              max_depth: Int) -> Result<[TmpEntry], tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpclean.plan_removal_to_depth")
+    if not tmproot.contains(root, path)
+        Err(tmproot.TmpOutsideRoot(tmproot.root_path(root), path))
+    elif not fs.exists(path) and not fs.is_symlink(path)
+        Ok([])
+    elif not settles_under(resolved_root(root), path)
+        Err(tmproot.TmpOutsideRoot(tmproot.root_path(root), path))
+    else
+        var out: [TmpEntry] = []
+        walk(path, 0, max_depth, var out)
+        Ok(out)
 
 // Whether a plan reached the bottom of every branch.
 //
-// False when `plan_removal_to_depth` cut one off, which is the one
-// case where performing the plan leaves a non-empty directory behind
-// and the directory removal at the end fails for a reason that is not
-// the machine's fault.
+// Two claims in one answer, because a caller acts on either: every
+// entry is in the order `remove_planned` performs — deepest first, no
+// entry shallower than the one after it — and the deepest entry is not
+// a directory.  A walk cut off by `plan_removal_to_depth` stops on one,
+// and that is the case where performing the plan leaves a non-empty
+// directory behind and the directory removal at the end fails for a
+// reason that is not the machine's fault.
+//
+// A tree whose deepest entry really is an empty directory answers
+// false as well.  The plan does not say which of the two it was, so
+// "every branch was walked" is answered only where the plan proves it.
 //
 // ```novo
 // use tmpclean
@@ -150,13 +276,17 @@ pub fn plan_removal_to_depth(root: tmproot.TmpRoot, path: Str,
 //     println("${done}")
 // ```
 pub fn plan_complete(plan: [TmpEntry]) -> Bool []
-    todo("tempdir-nv.tmpclean.plan_complete")
+    match list.first(plan)
+        None    => true
+        Some(e) => in_order(plan) and e.kind != TmpEntryDir
 
 // Perform exactly this plan, and answer what happened.
 //
-// Each entry is re-checked against `root` before it is touched, so a
-// hand-built plan cannot make this delete something outside it.  The
-// walk continues past a failure; the failures are in the report.
+// Each entry is re-checked against `root` before it is touched — the
+// spelling, and then the directory the entry sits in, resolved — so a
+// hand-built plan cannot make this delete something outside the root,
+// including through a symbolic link in the middle of a contained path.
+// The walk continues past a failure; the failures are in the report.
 //
 // ```novo
 // use tmproot
@@ -168,7 +298,26 @@ pub fn plan_complete(plan: [TmpEntry]) -> Bool []
 //     println("${rep.files}")
 // ```
 pub fn remove_planned(root: tmproot.TmpRoot, plan: [TmpEntry]) -> TmpRemoveReport [fs]
-    todo("tempdir-nv.tmpclean.remove_planned")
+    let base = resolved_root(root)
+    var files = 0
+    var dirs = 0
+    var links = 0
+    var failed: [TmpFailure] = []
+    for e in plan
+        if not tmproot.contains(root, e.path) or not settles_under(base, e.path)
+            list.push(failed, TmpFailure { path: e.path,
+                                           why: tmproot.TmpOutsideRoot(base, e.path) })
+        elif fs.delete(e.path)
+            if e.kind == TmpEntryDir
+                dirs = dirs + 1
+            elif e.kind == TmpEntrySymlink
+                links = links + 1
+            else
+                files = files + 1
+        else
+            list.push(failed, TmpFailure { path: e.path,
+                                           why: tmproot.TmpRemoveFailed(e.path) })
+    TmpRemoveReport { files: files, dirs: dirs, links: links, failed: failed }
 
 // Plan and perform, which is what `tmpdir.close` calls.
 //
@@ -189,7 +338,8 @@ pub fn remove_planned(root: tmproot.TmpRoot, plan: [TmpEntry]) -> TmpRemoveRepor
 // ```
 pub fn remove_tree(root: tmproot.TmpRoot,
                    path: Str) -> Result<TmpRemoveReport, tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpclean.remove_tree")
+    let plan = plan_removal(root, path)!
+    Ok(remove_planned(root, plan))
 
 // Remove the CONTENTS of a directory and leave the directory.
 //
@@ -209,7 +359,15 @@ pub fn remove_tree(root: tmproot.TmpRoot,
 // ```
 pub fn empty_tree(root: tmproot.TmpRoot,
                   path: Str) -> Result<TmpRemoveReport, tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpclean.empty_tree")
+    if not tmproot.contains(root, path)
+        Err(tmproot.TmpOutsideRoot(tmproot.root_path(root), path))
+    elif not fs.is_dir(path)
+        Ok(TmpRemoveReport { files: 0, dirs: 0, links: 0, failed: [] })
+    else
+        var out: [TmpEntry] = []
+        for name in fs.read_dir(path)
+            walk(child_of(path, name), 1, default_depth_limit(), var out)
+        Ok(remove_planned(root, out))
 
 // Whether the report records no failure.
 //
@@ -221,7 +379,7 @@ pub fn empty_tree(root: tmproot.TmpRoot,
 //     println("${tmpclean.report_clean(rep)}")
 // ```
 pub fn report_clean(rep: TmpRemoveReport) -> Bool []
-    todo("tempdir-nv.tmpclean.report_clean")
+    list.len(rep.failed) == 0
 
 // Everything removed, of every kind.
 //
@@ -233,7 +391,7 @@ pub fn report_clean(rep: TmpRemoveReport) -> Bool []
 //     println("${tmpclean.report_total(rep)}")
 // ```
 pub fn report_total(rep: TmpRemoveReport) -> Int []
-    todo("tempdir-nv.tmpclean.report_total")
+    rep.files + rep.dirs + rep.links
 
 // The report as one line for a test log: what went, and the first
 // path that did not.
@@ -250,7 +408,14 @@ pub fn report_total(rep: TmpRemoveReport) -> Int []
 //     println(tmpclean.report_line(rep))
 // ```
 pub fn report_line(rep: TmpRemoveReport) -> Str []
-    todo("tempdir-nv.tmpclean.report_line")
+    let total = report_total(rep)
+    let counts = "${rep.files} files, ${rep.dirs} dirs, ${rep.links} links"
+    let head = "removed ${total} (${counts})"
+    let tail = first_failure_tail(rep)
+    if str.is_empty(tail)
+        head
+    else
+        head + tail
 
 // The first failure, for a caller that wants a `?TmpError` rather than
 // a report.
@@ -265,7 +430,11 @@ pub fn report_line(rep: TmpRemoveReport) -> Str []
 //         None    => println("clean")
 // ```
 pub fn first_failure(rep: TmpRemoveReport) -> ?tmproot.TmpError []
-    todo("tempdir-nv.tmpclean.first_failure")
+    var out: ?tmproot.TmpError = None
+    for f in rep.failed
+        if out == None
+            out = Some(f.why)
+    out
 
 // A plan rendered one entry per line, deepest first, each line the
 // kind and the path.
@@ -280,7 +449,10 @@ pub fn first_failure(rep: TmpRemoveReport) -> ?tmproot.TmpError []
 //     println(tmpclean.render_plan([]))
 // ```
 pub fn render_plan(plan: [TmpEntry]) -> Str []
-    todo("tempdir-nv.tmpclean.render_plan")
+    var out = ""
+    for e in plan
+        out = out + kind_word(e.kind) + " " + e.path + "\n"
+    out
 
 // The depth a plan stops at when no ceiling is given: 64.
 //
@@ -295,7 +467,7 @@ pub fn render_plan(plan: [TmpEntry]) -> Str []
 //     println("${tmpclean.default_depth_limit()}")
 // ```
 pub fn default_depth_limit() -> Int []
-    todo("tempdir-nv.tmpclean.default_depth_limit")
+    64
 
 // Every directory under `root` whose name this naming policy could
 // have produced, with nothing removed.
@@ -317,4 +489,10 @@ pub fn default_depth_limit() -> Int []
 //     println("${list.len(found)}")
 // ```
 pub fn leaked_under(root: tmproot.TmpRoot, n: tmpname.TmpNaming) -> [Str] [fs]
-    todo("tempdir-nv.tmpclean.leaked_under")
+    let base = tmproot.root_path(root)
+    var found: [Str] = []
+    for name in fs.read_dir(base)
+        let full = child_of(base, name)
+        if fs.is_dir(full) and not fs.is_symlink(full) and tmpname.looks_generated(n, name)
+            list.push(found, full)
+    found

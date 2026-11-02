@@ -1,8 +1,5 @@
 // tmpclean_tests.nv — the removal, asserted as a plan.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: tempdir-nv.<module>.<fn>`.
-//
 // THE ORDER IS THE PROPERTY.  A plan that named a directory before the
 // things inside it would fail every directory removal, and the failure
 // would look like a permission problem rather than an ordering one.

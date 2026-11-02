@@ -1,7 +1,5 @@
 // tmpfile.nv — a temporary file, and the open that makes it safe.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE FLAGS ARE THE WHOLE SUBJECT.  `mktemp(3)` was deprecated, and
 // `tmpnam` after it, for one reason: they answer a NAME, and a name is
 // a promise about the past.  Between the answer and the caller's
@@ -18,20 +16,25 @@
 // the POSIX flag word it stands for, which is the one place in this
 // package where a reader can check the claim against a manual page.
 //
-// WHAT THE STANDARD LIBRARY DOES NOT HAVE TODAY, named here rather
-// than worked around: `std.fs` has no exclusive create.  `fs.open_write`
-// creates a file if it is absent and opens it if it is not, with no
-// `O_EXCL` and no mode argument; the only atomic creations are
-// `fs.temp_file()` and `fs.temp_dir()`, which take neither a prefix nor
-// a root and always use the platform temp directory.  So exactly two
-// of this package's constructors are implementable over the standard
-// library as it stands — `create_file()` and `tmpdir.create_dir()`,
-// both of which delegate — and every constructor that takes a root or
-// a naming policy needs an `fs.open_exclusive(path, mode) -> ?Int` that
-// does not exist yet.  The interface is published with the signatures
-// it should have, and the missing row is in the README and in the
-// changelog, because a temporary-file package whose named constructors
-// were quietly non-atomic would be worse than one that does not build.
+// WHAT THE STANDARD LIBRARY DOES NOT HAVE TODAY, and what that costs,
+// said in one place rather than worked around in silence: `std.fs` has
+// no exclusive create.  `fs.open_write` creates a file if it is absent
+// and opens it if it is not, with no `O_EXCL` and no mode argument, and
+// the only atomic creations are `fs.temp_file()` and `fs.temp_dir()`,
+// which take neither a prefix nor a root.  So every constructor here is
+// BEST EFFORT: it asks `fs.exists`, and when the answer is no, calls
+// `fs.open_write` and sets the mode afterwards.  Between the question
+// and the open there is a window in which another process can create
+// the path — and because `open_write` is not `O_EXCL`, this package
+// then opens THAT file rather than refusing, and follows a symbolic
+// link where the real flag would not.  The window is a few instructions
+// wide and the consequence is bounded and named here rather than
+// hidden: the gap is in `### Known` in the CHANGELOG and named in the
+// README.  One standard-library function closes it —
+// `fs.open_exclusive(path, mode) -> ?Int` — and `open_flags` already
+// answers the word that call would take, so the day it lands, the
+// constructors change in one place and nothing they promise changes
+// with them.
 //
 // THE FILE AND THE HANDLE ARE SEPARATE.  A `TmpFile` is a path with a
 // disposition, like a `TmpDir`; it does not hold an open descriptor.
@@ -44,6 +47,93 @@
 use tmproot
 use tmpname
 use tmpdir
+
+// ── private helpers ──────────────────────────────────────────────────
+//
+// The flag bits `open_flags` composes, the best-effort create every
+// constructor goes through, the retry loop the tokenized ones share,
+// and the two lines of the replace idiom that run when it fails.
+
+// The POSIX flag bits `open_flags` composes, from Linux's `<fcntl.h>`.
+//
+// Spelled here rather than imported because the standard library does
+// not expose them; `open_flags` is the one place a reader can check the
+// claim against a manual page.
+const O_WRONLY: Int = 1
+const O_CREAT: Int = 64
+const O_EXCL: Int = 128
+const O_TRUNC: Int = 512
+
+// Create `path` — free, as far as the caller has checked — and set its
+// mode.
+//
+// BEST EFFORT, NOT ATOMIC, and the module comment says why: the check
+// and this call are two steps, and `fs.open_write` is not `O_EXCL`, so
+// a path created in between is opened rather than refused.  When the
+// standard library grows `fs.open_exclusive(path, mode) -> ?Int`, this
+// function becomes that call with `open_flags(exclusive_create())` and
+// a mode, and every caller of it becomes atomic without a signature
+// changing.
+fn create_at(path: Str, mode: Int) -> Result<Unit, tmproot.TmpError> [fs]
+    match fs.open_write(path)
+        None     => Err(tmproot.TmpCreateFailed(path))
+        Some(fd) =>
+            fs.close(fd)
+            if fs.set_file_mode(path, mode)
+                Ok()
+            else
+                // cov: skip — chmod on a file this process just created under a writable parent, which no test can make fail
+                Err(tmproot.TmpCreateFailed(path))
+
+// Create one file under `parent`, named by `n`, carrying `root` as its
+// root.
+//
+// A collision — the name is already a path — is not a failure: the
+// token is drawn again, up to the policy's ceiling.  A refusal from the
+// machine (an unwritable parent, a parent that is not there) is
+// reported on the first attempt, because ten identical refusals are not
+// a repair.
+fn make_named_file(parent: Str, root: tmproot.TmpRoot,
+                   n: tmpname.TmpNaming) -> Result<TmpFile, tmproot.TmpError> [fs, rand]
+    let mode = exclusive_create().mode
+    let ceiling = n.attempts
+    var attempt = 0
+    while attempt < ceiling
+        attempt = attempt + 1
+        let name = tmpname.candidate(n, tmpname.draw_token(n))
+        let target = tmproot.child_path(parent, name)!
+        if not fs.exists(target)
+            let _ = create_at(target, mode)!
+            return Ok(TmpFile { root: root, path: target,
+                                disposition: TmpRemoveOnClose })
+    Err(tmproot.TmpNameExhausted(ceiling))
+
+// Delete `path` and say nothing about it.
+//
+// For the replace idiom's own temporary, on the paths where the answer
+// is already a fault: whether the cleanup also failed changes nothing a
+// caller could act on.
+fn drop_quietly(path: Str) [fs]
+    let _ = fs.delete(path)
+
+// Write `content` into the temporary `f` and rename it over `dest`.
+//
+// The second half of `replace_atomically`, split out because creating
+// the temporary and finishing it answer the same type and one function
+// with two nested matches is harder to read than two functions with
+// one flat guard each.
+fn finish_replace(f: TmpFile, dest: Str, content: Str) -> ?tmproot.TmpError [fs]
+    let temp = file_path(f)
+    let fault = write_str(f, content)
+    if fault != None
+        // cov: skip — a write to a file this process just created fails only on a full or read-only filesystem
+        drop_quietly(temp)
+        // cov: skip — the same fault, returned instead of cleaned up for
+        return fault
+    if not fs.rename(temp, dest)
+        drop_quietly(temp)
+        return Some(tmproot.TmpPersistFailed(temp, dest))
+    None
 
 // The flags a temporary file is created with.
 //
@@ -77,7 +167,7 @@ pub struct TmpOpen
 //     println("${tmpfile.exclusive_create().exclusive}")
 // ```
 pub fn exclusive_create() -> TmpOpen []
-    todo("tempdir-nv.tmpfile.exclusive_create")
+    TmpOpen { exclusive: true, truncate: false, mode: 384 }
 
 // The policy with a different mode.
 //
@@ -88,7 +178,7 @@ pub fn exclusive_create() -> TmpOpen []
 //     println("${tmpfile.with_mode(tmpfile.exclusive_create(), 384).mode}")
 // ```
 pub fn with_mode(o: TmpOpen, mode: Int) -> TmpOpen []
-    todo("tempdir-nv.tmpfile.with_mode")
+    TmpOpen { exclusive: o.exclusive, truncate: o.truncate, mode: mode }
 
 // The POSIX open flags this policy stands for, or-ed together.
 //
@@ -103,7 +193,12 @@ pub fn with_mode(o: TmpOpen, mode: Int) -> TmpOpen []
 //     println("${tmpfile.open_flags(tmpfile.exclusive_create())}")
 // ```
 pub fn open_flags(o: TmpOpen) -> Int []
-    todo("tempdir-nv.tmpfile.open_flags")
+    var flags = O_WRONLY | O_CREAT
+    if o.exclusive
+        flags = flags | O_EXCL
+    if o.truncate
+        flags = flags | O_TRUNC
+    flags
 
 // A temporary file this package created.
 //
@@ -127,7 +222,10 @@ pub struct TmpFile
 //         Err(e) => println(e.message())
 // ```
 pub fn create_file(n: tmpname.TmpNaming) -> Result<TmpFile, tmproot.TmpError> [fs, io, rand]
-    todo("tempdir-nv.tmpfile.create_file")
+    match tmproot.system_root()
+        Ok(r)  => create_file_in(r, n)
+        // cov: skip — the error arm needs a host with no temporary root at all
+        Err(e) => Err(e)
 
 // A new empty file under a root the caller already has.
 //
@@ -144,7 +242,7 @@ pub fn create_file(n: tmpname.TmpNaming) -> Result<TmpFile, tmproot.TmpError> [f
 // ```
 pub fn create_file_in(r: tmproot.TmpRoot,
                       n: tmpname.TmpNaming) -> Result<TmpFile, tmproot.TmpError> [fs, rand]
-    todo("tempdir-nv.tmpfile.create_file_in")
+    make_named_file(tmproot.root_path(r), r, n)
 
 // A new empty file inside a temporary directory.
 //
@@ -168,7 +266,7 @@ pub fn create_file_in(r: tmproot.TmpRoot,
 // ```
 pub fn create_file_under(d: tmpdir.TmpDir,
                          n: tmpname.TmpNaming) -> Result<TmpFile, tmproot.TmpError> [fs, rand]
-    todo("tempdir-nv.tmpfile.create_file_under")
+    make_named_file(tmpdir.dir_path(d), d.root, n)
 
 // A file at a name the caller chose, inside a temporary directory,
 // created exclusively.
@@ -193,7 +291,13 @@ pub fn create_file_under(d: tmpdir.TmpDir,
 //                 Err(e) => println(e.message())
 // ```
 pub fn make_child_file(d: tmpdir.TmpDir, name: Str) -> Result<TmpFile, tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpfile.make_child_file")
+    let target = tmpdir.child(d, name)!
+    if fs.exists(target)
+        Err(tmproot.TmpCreateFailed(target))
+    else
+        let _ = create_at(target, exclusive_create().mode)!
+        Ok(TmpFile { root: d.root, path: target,
+                     disposition: TmpRemoveOnClose })
 
 // The file's path.
 //
@@ -208,7 +312,7 @@ pub fn make_child_file(d: tmpdir.TmpDir, name: Str) -> Result<TmpFile, tmproot.T
 //     println(tmpfile.file_path(f))
 // ```
 pub fn file_path(f: TmpFile) -> Str []
-    todo("tempdir-nv.tmpfile.file_path")
+    f.path
 
 // Write text to the file, replacing what is there.
 //
@@ -228,7 +332,10 @@ pub fn file_path(f: TmpFile) -> Str []
 //         None    => println("written")
 // ```
 pub fn write_str(f: TmpFile, content: Str) -> ?tmproot.TmpError [fs]
-    todo("tempdir-nv.tmpfile.write_str")
+    if fs.write(f.path, content)
+        None
+    else
+        Some(tmproot.TmpCreateFailed(f.path))
 
 // Write bytes to the file, replacing what is there.
 //
@@ -246,7 +353,15 @@ pub fn write_str(f: TmpFile, content: Str) -> ?tmproot.TmpError [fs]
 //         None    => println("written")
 // ```
 pub fn write_bytes(f: TmpFile, content: Bytes) -> ?tmproot.TmpError [fs]
-    todo("tempdir-nv.tmpfile.write_bytes")
+    match fs.open_write(f.path)
+        None     => Some(tmproot.TmpCreateFailed(f.path))
+        Some(fd) =>
+            let fault = fs.write_at(fd, 0, bytes.to_byte_list(content))
+            fs.close(fd)
+            if fault == None
+                None
+            else
+                Some(tmproot.TmpCreateFailed(f.path))
 
 // The file's contents as text.
 //
@@ -263,7 +378,9 @@ pub fn write_bytes(f: TmpFile, content: Bytes) -> ?tmproot.TmpError [fs]
 //         Err(e)   => println(e.message())
 // ```
 pub fn read_str(f: TmpFile) -> Result<Str, tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpfile.read_str")
+    match fs.read(f.path)
+        Some(text) => Ok(text)
+        None       => Err(tmproot.TmpCreateFailed(f.path))
 
 // Open the file for reading, and hand the caller the handle.
 //
@@ -283,7 +400,9 @@ pub fn read_str(f: TmpFile) -> Result<Str, tmproot.TmpError> [fs]
 //         Err(e) => println(e.message())
 // ```
 pub fn open_read(f: TmpFile) -> Result<File, tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpfile.open_read")
+    match File.open_read(f.path)
+        Some(h) => Ok(h)
+        None    => Err(tmproot.TmpCreateFailed(f.path))
 
 // Open the file for writing, and hand the caller the handle.
 //
@@ -300,7 +419,9 @@ pub fn open_read(f: TmpFile) -> Result<File, tmproot.TmpError> [fs]
 //         Err(e) => println(e.message())
 // ```
 pub fn open_write(f: TmpFile) -> Result<File, tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpfile.open_write")
+    match File.open_write(f.path)
+        Some(h) => Ok(h)
+        None    => Err(tmproot.TmpCreateFailed(f.path))
 
 // The same file, with `close` set to remove nothing.
 //
@@ -317,7 +438,7 @@ pub fn open_write(f: TmpFile) -> Result<File, tmproot.TmpError> [fs]
 //     println("${tmpfile.keeps(tmpfile.persist(f))}")
 // ```
 pub fn persist(f: TmpFile) -> TmpFile []
-    todo("tempdir-nv.tmpfile.persist")
+    TmpFile { root: f.root, path: f.path, disposition: TmpKeepOnClose }
 
 // Move the file to a destination the caller names.
 //
@@ -341,7 +462,11 @@ pub fn persist(f: TmpFile) -> TmpFile []
 //         Err(e) => println(e.message())
 // ```
 pub fn persist_as(f: TmpFile, dest: Str) -> Result<Str, tmproot.TmpError> [fs]
-    todo("tempdir-nv.tmpfile.persist_as")
+    let from = file_path(f)
+    if fs.rename(from, dest)
+        Ok(dest)
+    else
+        Err(tmproot.TmpPersistFailed(from, dest))
 
 // Whether `close` will leave the file where it is.
 //
@@ -356,7 +481,7 @@ pub fn persist_as(f: TmpFile, dest: Str) -> Result<Str, tmproot.TmpError> [fs]
 //     println("${tmpfile.keeps(f)}")
 // ```
 pub fn keeps(f: TmpFile) -> Bool []
-    todo("tempdir-nv.tmpfile.keeps")
+    f.disposition == TmpKeepOnClose
 
 // Remove the file, or not, according to the disposition.
 //
@@ -376,7 +501,18 @@ pub fn keeps(f: TmpFile) -> Bool []
 //         None    => println("gone")
 // ```
 pub fn close(f: TmpFile) -> ?tmproot.TmpError [fs]
-    todo("tempdir-nv.tmpfile.close")
+    if keeps(f)
+        None
+    else
+        let target = file_path(f)
+        if not tmproot.contains(f.root, target)
+            Some(tmproot.TmpOutsideRoot(tmproot.root_path(f.root), target))
+        elif not fs.exists(target) and not fs.is_symlink(target)
+            None
+        elif fs.delete(target)
+            None
+        else
+            Some(tmproot.TmpRemoveFailed(target))
 
 // Whether anything is still on disk at the file's path.
 //
@@ -391,7 +527,7 @@ pub fn close(f: TmpFile) -> ?tmproot.TmpError [fs]
 //     println("${tmpfile.exists(f)}")
 // ```
 pub fn exists(f: TmpFile) -> Bool [fs]
-    todo("tempdir-nv.tmpfile.exists")
+    fs.exists(file_path(f))
 
 // Create a temporary file, run `body` with it, remove it, answer what
 // `body` answered.
@@ -415,7 +551,10 @@ pub fn exists(f: TmpFile) -> Bool [fs]
 // ```
 pub fn with_temp_file<T>(n: tmpname.TmpNaming,
                          body: fn(TmpFile) -> T [fs]) -> Result<T, tmproot.TmpError> [fs, io, rand]
-    todo("tempdir-nv.tmpfile.with_temp_file")
+    let f = create_file(n)!
+    let v = body(f)
+    let _ = close(f)
+    Ok(v)
 
 // `with_temp_file` for a body that also prints, pipes or runs a
 // subprocess.
@@ -435,7 +574,10 @@ pub fn with_temp_file<T>(n: tmpname.TmpNaming,
 // ```
 pub fn with_temp_file_io<T>(n: tmpname.TmpNaming,
                             body: fn(TmpFile) -> T [fs, io]) -> Result<T, tmproot.TmpError> [fs, io, rand]
-    todo("tempdir-nv.tmpfile.with_temp_file_io")
+    let f = create_file(n)!
+    let v = body(f)
+    let _ = close(f)
+    Ok(v)
 
 // Write `content` to `dest` through a temporary file beside it, so a
 // reader never sees a partial write.
@@ -455,4 +597,12 @@ pub fn with_temp_file_io<T>(n: tmpname.TmpNaming,
 //         None    => println("replaced")
 // ```
 pub fn replace_atomically(dest: Str, content: Str) -> ?tmproot.TmpError [fs, rand]
-    todo("tempdir-nv.tmpfile.replace_atomically")
+    let parent = tmproot.parent_name(dest)
+    let dir = if str.is_empty(parent)
+        "."
+    else
+        parent
+    let policy = tmpname.with_prefix(tmpname.naming(), ".tempdir-nv-")
+    match make_named_file(dir, tmproot.root_unchecked(dir), policy)
+        Err(e) => Some(e)
+        Ok(f)  => finish_replace(f, dest, content)

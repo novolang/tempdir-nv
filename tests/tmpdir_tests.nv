@@ -1,9 +1,6 @@
 // tmpdir_tests.nv — the disposition, and the two ways a caller gets
 // cleanup wrong in a language with no destructors.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: tempdir-nv.<module>.<fn>`.
-//
 // THE ASSERTIONS THAT MATTER ARE ABOUT THE VALUE, not the filesystem.
 // `persist` answers a new `TmpDir` and does not change the old one;
 // `close` on a kept directory reports zero rather than removing; and a
@@ -33,7 +30,7 @@ fn test_persist_answers_a_new_value_and_leaves_the_old_one_alone() [io]
     test.assert(tmpdir.keeps(kept))
 
     test.case("the old value still removes")
-    test.assert(tmpdir.keeps(d) == false)
+    test.assert(not tmpdir.keeps(d))
 
     test.case("and both name the same directory")
     test.assert(tmpdir.dir_path(kept) == tmpdir.dir_path(d))
@@ -100,7 +97,7 @@ fn test_closing_a_directory_outside_its_root_removes_nothing() [io, fs]
     test.assert(tmpclean.report_total(rep) == 0)
 
     test.case("and the refusal is reported rather than swallowed")
-    test.assert(tmpclean.report_clean(rep) == false)
+    test.assert(not tmpclean.report_clean(rep))
     test.assert(list.len(rep.failed) == 1)
 
 @test

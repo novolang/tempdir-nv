@@ -1,8 +1,6 @@
 // tmproot.nv — the directory this package created, and what that
 // licenses it to delete.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A TEMPORARY-FILE LIBRARY IS A DELETE LOOP WITH A NICE NAME ON IT.
 // Everything else it does — pick a name, create a directory, hand back
 // a path — is one call.  The part that can destroy a person's work is
@@ -33,6 +31,8 @@
 // and `contains` compares what it was given.  A caller that mixes a
 // resolved path with an unresolved one gets a refusal rather than a
 // deletion, which is the failure mode to have.
+
+use tmpname
 
 // A directory this package may create things in and remove things
 // under.
@@ -88,10 +88,13 @@ pub enum TmpError
     // paths, because the usual cause is that the destination is on
     // another filesystem and rename does not cross one.
     TmpPersistFailed(from: Str, to: Str)
-    // The value was closed already.  Closing twice is not an error a
-    // caller has to prevent — `close` is total — but the second close
-    // reports it rather than silently deleting whatever now lives at
-    // that path.
+    // The value was closed already.
+    //
+    // Nothing in this package produces it: a closed `TmpDir` and one
+    // that never existed are the same value, so `close` cannot tell
+    // them apart and a second close answers the quiet, empty report an
+    // absent path gets.  It stays on the surface for a caller keeping
+    // lifetimes of its own.
     TmpAlreadyClosed(path: Str)
 
 // The sentence a `Result<_, TmpError>` carries.
@@ -114,9 +117,100 @@ pub enum TmpError
 //         Err(e) => println(e.message())
 // ```
 impl Error for TmpError
-    // Panics with `not implemented` until the bodies land.
+    // The sentence a caller prints after `error: `, lowercase and with
+    // no trailing period.
     fn message(self) -> Str
-        todo("tempdir-nv.tmproot.TmpError.message")
+        match self
+            TmpRootUnset               => "no temporary root: TMPDIR is unset and no fallback exists"
+            TmpRootNotDirectory(path)  => "`${path}` is not a directory"
+            TmpRootNotWritable(path)   => "`${path}` cannot be created in"
+            TmpCreateFailed(path)      => "could not create `${path}`"
+            TmpNameExhausted(attempts) => "no free name after ${attempts} attempts"
+            TmpBadName(name)           => "`${name}` is not a single path component"
+            TmpOutsideRoot(root, path) => "`${path}` is not under the root `${root}`"
+            TmpRemoveFailed(path)      => "could not remove `${path}`"
+            TmpPersistFailed(from, to) => "could not move `${from}` to `${to}`"
+            TmpAlreadyClosed(path)     => "`${path}` was already closed"
+
+// ── private helpers ──────────────────────────────────────────────────
+//
+// Path arithmetic on strings, with no filesystem call anywhere: these
+// are what `normalise`, `contains`, `join`, `child_path` and the
+// component readers are made of.  Private, because the module's whole
+// argument is that a caller has one way to build a path and one way to
+// check it.
+
+// `/` as a byte, so the scans below compare integers rather than
+// one-byte strings.
+const SEP: Int = 47
+
+// `parent/name` with exactly one separator, whether or not `parent`
+// carries a trailing one already, and no separator at all when
+// `parent` is empty.
+fn join_pair(parent: Str, name: Str) -> Str []
+    if str.is_empty(parent)
+        name
+    elif str.ends_with(parent, "/")
+        parent + name
+    else
+        parent + "/" + name
+
+// The path with every trailing separator but the one on `/` itself
+// removed, so the component readers below have one shape to handle.
+fn strip_trailing(path: Str) -> Str []
+    var end = str.len(path)
+    while end > 1 and str.byte_at_or(path, end - 1, 0) == SEP
+        end = end - 1
+    str.slice(path, 0, end)
+
+// The index of the last separator in `path`, or `-1` when there is
+// none.  `-1` is what makes a bare name its own base name and the
+// child of nothing.
+fn last_separator(path: Str) -> Int []
+    var i = str.len(path) - 1
+    var at = -1
+    while i >= 0 and at < 0
+        if str.byte_at_or(path, i, 0) == SEP
+            at = i
+        i = i - 1
+    at
+
+// Whether `inner`, already normalised and absolute, is `root` itself
+// or sits under it, comparing whole segments rather than a prefix.
+fn under(root: Str, inner: Str) -> Bool []
+    if inner == root
+        true
+    elif root == "/"
+        str.starts_with(inner, "/")
+    else
+        str.starts_with(inner, root + "/")
+
+// Whether a file can be created in `path` right now.
+//
+// There is no `fs.is_writable`, and a mode bit is not the answer: a
+// root-owned 0755 directory reads as writable to a mode check and
+// refuses the create.  So this writes — the same thing the first real
+// create would do — and removes it again.  A probe that cannot be
+// created under any of its names is the refusal `root_at` reports.
+fn writable_root(path: Str) -> Bool [fs]
+    var ok = false
+    var i = 0
+    while not ok and i < 8
+        let probe = join_pair(path, ".tempdir-nv-write-probe-${i}")
+        if fs.write(probe, "")
+            ok = true
+            let _ = fs.delete(probe)
+        i = i + 1
+    ok
+
+// A root at `path`, made when it is absent, and never a `Result`: the
+// fallback of a caller that would rather carry on than stop.
+
+// cov: skip — only system_root_or reaches it, and only on a host with no temporary root
+fn root_or_make(path: Str) -> TmpRoot [fs]
+    if not fs.is_dir(path)
+        let _ = fs.mkdir_all(path)
+    TmpRoot { path: normalise(path) }
 
 // The platform temp root: `TMPDIR` when the environment sets it,
 // otherwise the platform's fallback.
@@ -140,7 +234,17 @@ impl Error for TmpError
 //         Err(_) => println("no temp root")
 // ```
 pub fn system_root() -> Result<TmpRoot, TmpError> [fs, io]
-    todo("tempdir-nv.tmproot.system_root")
+    let named = env.get("TMPDIR") ?? ""
+    if fs.is_dir(named)
+        Ok(TmpRoot { path: normalise(named) })
+    elif fs.is_dir("/tmp")
+        Ok(TmpRoot { path: "/tmp" })
+    elif fs.is_dir("/var/tmp")
+        // cov: skip — needs a host where /tmp is missing and /var/tmp is not
+        Ok(TmpRoot { path: "/var/tmp" })
+    else
+        // cov: skip — needs a host with no temporary root at all
+        Err(TmpRootUnset)
 
 // The platform temp root, or a caller's fallback when there is none.
 //
@@ -155,7 +259,10 @@ pub fn system_root() -> Result<TmpRoot, TmpError> [fs, io]
 //     println(tmproot.root_path(r))
 // ```
 pub fn system_root_or(fallback: Str) -> TmpRoot [fs, io]
-    todo("tempdir-nv.tmproot.system_root_or")
+    match system_root()
+        Ok(r)  => r
+        // cov: skip — the error arm needs a host with no temporary root at all
+        Err(_) => root_or_make(fallback)
 
 // A root the caller names, checked: it exists, it is a directory, and
 // this process can create in it.
@@ -174,7 +281,12 @@ pub fn system_root_or(fallback: Str) -> TmpRoot [fs, io]
 //         Err(_) => println("not usable")
 // ```
 pub fn root_at(path: Str) -> Result<TmpRoot, TmpError> [fs]
-    todo("tempdir-nv.tmproot.root_at")
+    if not fs.is_dir(path)
+        Err(TmpRootNotDirectory(path))
+    elif not writable_root(path)
+        Err(TmpRootNotWritable(path))
+    else
+        Ok(TmpRoot { path: normalise(path) })
 
 // A root the caller names, created if it is absent, with every missing
 // parent.
@@ -191,7 +303,14 @@ pub fn root_at(path: Str) -> Result<TmpRoot, TmpError> [fs]
 //         Err(_) => println("could not make it")
 // ```
 pub fn root_make(path: Str) -> Result<TmpRoot, TmpError> [fs]
-    todo("tempdir-nv.tmproot.root_make")
+    if fs.is_dir(path)
+        Ok(TmpRoot { path: normalise(path) })
+    elif fs.exists(path)
+        Err(TmpRootNotDirectory(path))
+    elif fs.mkdir_all(path)
+        Ok(TmpRoot { path: normalise(path) })
+    else
+        Err(TmpCreateFailed(path))
 
 // A root from a path, with NO check at all.
 //
@@ -210,7 +329,7 @@ pub fn root_make(path: Str) -> Result<TmpRoot, TmpError> [fs]
 //     println(tmproot.root_path(tmproot.root_unchecked("/tmp")))
 // ```
 pub fn root_unchecked(path: Str) -> TmpRoot []
-    todo("tempdir-nv.tmproot.root_unchecked")
+    TmpRoot { path: normalise(path) }
 
 // The root's path, absolute, with no trailing separator.
 //
@@ -221,7 +340,7 @@ pub fn root_unchecked(path: Str) -> TmpRoot []
 //     println(tmproot.root_path(tmproot.root_unchecked("/tmp/")))
 // ```
 pub fn root_path(r: TmpRoot) -> Str []
-    todo("tempdir-nv.tmproot.root_path")
+    r.path
 
 // `root/name`, with exactly one separator.
 //
@@ -235,7 +354,7 @@ pub fn root_path(r: TmpRoot) -> Str []
 //     println(tmproot.join(tmproot.root_unchecked("/tmp"), "fixture-1"))
 // ```
 pub fn join(r: TmpRoot, name: Str) -> Str []
-    todo("tempdir-nv.tmproot.join")
+    join_pair(root_path(r), name)
 
 // `parent/name`, with `name` checked as a single path component.
 //
@@ -252,7 +371,10 @@ pub fn join(r: TmpRoot, name: Str) -> Str []
 //         Err(_) => println("refused")
 // ```
 pub fn child_path(parent: Str, name: Str) -> Result<Str, TmpError> []
-    todo("tempdir-nv.tmproot.child_path")
+    if tmpname.component_ok(name)
+        Ok(join_pair(parent, name))
+    else
+        Err(TmpBadName(name))
 
 // Whether `path` is the root itself or lies under it.
 //
@@ -275,7 +397,10 @@ pub fn child_path(parent: Str, name: Str) -> Result<Str, TmpError> []
 //     println("${under}")
 // ```
 pub fn contains(r: TmpRoot, path: Str) -> Bool []
-    todo("tempdir-nv.tmproot.contains")
+    if not is_absolute(path)
+        false
+    else
+        under(normalise(root_path(r)), normalise(path))
 
 // The normalisation `contains` compares with, published so a caller
 // can see what it did.
@@ -292,7 +417,23 @@ pub fn contains(r: TmpRoot, path: Str) -> Bool []
 //     println(tmproot.normalise("/tmp//a/./b/../c/"))
 // ```
 pub fn normalise(path: Str) -> Str []
-    todo("tempdir-nv.tmproot.normalise")
+    let rooted = is_absolute(path)
+    var stack: [Str] = []
+    for part in str.split(path, "/")
+        if str.is_empty(part) or part == "."
+            continue
+        elif part == ".."
+            if list.len(stack) > 0
+                stack = list.take(stack, list.len(stack) - 1)
+            elif not rooted
+                list.push(stack, part)
+        else
+            list.push(stack, part)
+    let body = str.join(stack, "/")
+    if rooted
+        "/" + body
+    else
+        body
 
 // Whether a path is absolute on this platform.
 //
@@ -304,7 +445,7 @@ pub fn normalise(path: Str) -> Str []
 //     println("${abs}")
 // ```
 pub fn is_absolute(path: Str) -> Bool []
-    todo("tempdir-nv.tmproot.is_absolute")
+    str.starts_with(path, "/")
 
 // The last component of a path, with no separator.
 //
@@ -315,7 +456,12 @@ pub fn is_absolute(path: Str) -> Bool []
 //     println(tmproot.base_name("/tmp/fixture-7a2f/data.json"))
 // ```
 pub fn base_name(path: Str) -> Str []
-    todo("tempdir-nv.tmproot.base_name")
+    let cut = strip_trailing(path)
+    let at = last_separator(cut)
+    if at < 0
+        cut
+    else
+        str.slice(cut, at + 1, str.len(cut))
 
 // Everything before the last component, with no trailing separator.
 //
@@ -326,7 +472,14 @@ pub fn base_name(path: Str) -> Str []
 //     println(tmproot.parent_name("/tmp/fixture-7a2f/data.json"))
 // ```
 pub fn parent_name(path: Str) -> Str []
-    todo("tempdir-nv.tmproot.parent_name")
+    let cut = strip_trailing(path)
+    let at = last_separator(cut)
+    if at < 0
+        ""
+    elif at == 0
+        "/"
+    else
+        str.slice(cut, 0, at)
 
 // One line a person can act on, naming the path.
 //
@@ -337,7 +490,7 @@ pub fn parent_name(path: Str) -> Str []
 //     println(tmproot.error_text(TmpRootUnset))
 // ```
 pub fn error_text(e: TmpError) -> Str []
-    todo("tempdir-nv.tmproot.error_text")
+    e.message()
 
 // The path a fault is about, or `""` for the two variants that carry
 // none.
@@ -352,7 +505,17 @@ pub fn error_text(e: TmpError) -> Str []
 //     println(tmproot.error_path(TmpCreateFailed("/tmp/fixture-7a2f")))
 // ```
 pub fn error_path(e: TmpError) -> Str []
-    todo("tempdir-nv.tmproot.error_path")
+    match e
+        TmpRootUnset              => ""
+        TmpRootNotDirectory(path) => path
+        TmpRootNotWritable(path)  => path
+        TmpCreateFailed(path)     => path
+        TmpNameExhausted(_)       => ""
+        TmpBadName(name)          => name
+        TmpOutsideRoot(_, path)   => path
+        TmpRemoveFailed(path)     => path
+        TmpPersistFailed(from, _) => from
+        TmpAlreadyClosed(path)    => path
 
 // Whether the fault says the caller asked for something impossible,
 // as opposed to the machine refusing.
@@ -369,4 +532,7 @@ pub fn error_path(e: TmpError) -> Str []
 //     println("${mine}")
 // ```
 pub fn is_caller_fault(e: TmpError) -> Bool []
-    todo("tempdir-nv.tmproot.is_caller_fault")
+    match e
+        TmpBadName(_)        => true
+        TmpOutsideRoot(_, _) => true
+        _                    => false

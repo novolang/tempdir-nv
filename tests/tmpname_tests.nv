@@ -1,8 +1,5 @@
 // tmpname_tests.nv — the naming scheme, pinned without entropy.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: tempdir-nv.<module>.<fn>`.
-//
 // THE POINT OF THE SPLIT IS THESE TESTS.  `candidate` and
 // `encode_token` are `[]`, so the shape of a name — prefix, six
 // characters of alphabet, suffix — is asserted with no `[rand]` row
@@ -61,13 +58,13 @@ fn test_the_alphabet_leaves_out_the_characters_that_misread() [io]
     test.assert(str.len(a) == 32)
 
     test.case("no zero, one, ell or oh")
-    test.assert(str.contains(a, "0") == false)
-    test.assert(str.contains(a, "1") == false)
-    test.assert(str.contains(a, "l") == false)
-    test.assert(str.contains(a, "o") == false)
+    test.assert(not str.contains(a, "0"))
+    test.assert(not str.contains(a, "1"))
+    test.assert(not str.contains(a, "l"))
+    test.assert(not str.contains(a, "o"))
 
     test.case("no upper case, because two filesystems fold it")
-    test.assert(str.contains(a, "A") == false)
+    test.assert(not str.contains(a, "A"))
 
 @test
 fn test_the_name_space_is_the_argument_for_the_attempt_ceiling() [io]
@@ -91,14 +88,14 @@ fn test_component_ok_is_the_check_child_path_runs() [io]
     test.assert(tmpname.component_ok("note.txt"))
 
     test.case("a separator")
-    test.assert(tmpname.component_ok("a/b") == false)
+    test.assert(not tmpname.component_ok("a/b"))
 
     test.case("dot and dot-dot")
-    test.assert(tmpname.component_ok(".") == false)
-    test.assert(tmpname.component_ok("..") == false)
+    test.assert(not tmpname.component_ok("."))
+    test.assert(not tmpname.component_ok(".."))
 
     test.case("the empty name")
-    test.assert(tmpname.component_ok("") == false)
+    test.assert(not tmpname.component_ok(""))
 
 @test
 fn test_looks_generated_is_necessary_and_not_sufficient() [io]
@@ -108,13 +105,13 @@ fn test_looks_generated_is_necessary_and_not_sufficient() [io]
     test.assert(tmpname.looks_generated(n, "novo-a2f4k9"))
 
     test.case("the wrong prefix")
-    test.assert(tmpname.looks_generated(n, "other-a2f4k9") == false)
+    test.assert(not tmpname.looks_generated(n, "other-a2f4k9"))
 
     test.case("the wrong token length")
-    test.assert(tmpname.looks_generated(n, "novo-a2f4") == false)
+    test.assert(not tmpname.looks_generated(n, "novo-a2f4"))
 
     test.case("a character outside the alphabet")
-    test.assert(tmpname.looks_generated(n, "novo-a2f4k0") == false)
+    test.assert(not tmpname.looks_generated(n, "novo-a2f4k0"))
 
 @test
 fn test_a_policy_is_built_by_changing_one_field_at_a_time() [io]

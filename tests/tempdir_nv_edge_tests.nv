@@ -1,0 +1,792 @@
+// tempdir_nv_edge_tests.nv — the edges the five module suites do not
+// reach, and two of them are the reason this file exists.
+//
+// THE CONTAINMENT REFUSAL, CONSTRUCTED.  "A plan that leaves the root
+// is refused" is this package's security property, and a plan that
+// leaves the root by SPELLING ("../", a sibling) is the easy half.  The
+// half that needs a filesystem is a plan whose path is written INSIDE
+// the root and RESOLVES outside it, through a directory symbolic link
+// in the middle of the path.  The tests below build exactly that — a
+// scratch tree from `fs.temp_dir()`, a second scratch tree as the
+// outside, a link between them — and pin three things: the walk records
+// the link as a link and never enters it; planning a path through the
+// link is refused; and a hand-built plan naming such a path is refused
+// by the performing half with nothing removed and the outside file
+// still on disk.
+//
+// AND THE CALLBACK SHAPE AROUND AN ERROR.  A body that ANSWERS an error
+// is the case a caller in a language with no destructors has to be able
+// to rely on: the answer is a value, the tree is removed anyway, and the
+// removal happens before the call returns.  `with_temp_dir` is asserted
+// against exactly that, and the test asserts the directory the body was
+// given is already gone by the time the answer is in hand.
+//
+// THIS FILE CLEANS UP AFTER ITSELF.  Every scratch tree comes from
+// `fs.temp_dir()`, whose name the standard library makes unique, and
+// every test removes what it made through this package's own
+// `remove_tree` — so the suite is repeatable rather than one-shot, and
+// a second run starts from the same state as the first.
+//
+// AND THE EDGES A GREEN PACKAGE STILL MISSES.  The second half of the
+// file is the coverage pass: the path arithmetic at its extremes, the
+// environment-named root, the making of a root, the child makers, the
+// refusing half of the durable replace, and the faults a path that is
+// not a writable file produces.  A branch that no test can construct on
+// a host is marked in the source instead, and the marker names it.
+
+use std.test
+use std.list
+use std.bytes
+use tmproot
+use tmpname
+use tmpdir
+use tmpfile
+use tmpclean
+
+// A scratch root no other run of this suite can collide with.
+fn scratch() -> Str [fs]
+    fs.temp_dir()
+
+// Remove a scratch tree this suite made, root and all.
+//
+// Through the package's own removal rather than `fs.delete`, so the
+// cleanup is also the integration: a tree with a link in it comes down
+// with the link unlinked and nothing beyond it touched.
+fn drop_scratch(path: Str) [fs]
+    let _ = tmpclean.remove_tree(tmproot.root_unchecked(path), path)
+
+// A body for `with_temp_dir` that ANSWERS an error, carrying the
+// directory's own path so the caller can look for it afterwards.
+fn body_answers_an_error(d: tmpdir.TmpDir) -> Result<Str, tmproot.TmpError> [fs]
+    Err(tmproot.TmpCreateFailed(tmpdir.dir_path(d)))
+
+// A body for `with_temp_file` that writes three bytes — one of them a
+// NUL — and answers the path only when the file on disk really holds
+// three bytes.
+fn write_nul_and_report(d: tmpfile.TmpFile) -> Result<Str, tmproot.TmpError> [fs]
+    let target = tmpfile.file_path(d)
+    match tmpfile.write_bytes(d, bytes.from_byte_list([104, 0, 105]))
+        Some(e) => Err(e)
+        None    =>
+            if fs.size(target) == Some(3)
+                Ok(target)
+            else
+                Err(tmproot.TmpRemoveFailed(target))
+
+// The security property, first half: a link to a directory outside the
+// tree is planned as a link, never entered, and the outside survives.
+@test
+fn test_a_link_out_of_the_tree_is_planned_as_a_link_and_never_entered() [io, fs]
+    let home = scratch()
+    let outside = home + "/sentinel.txt"
+    let _ = fs.write(outside, "keep me")
+
+    let tree = scratch()
+    let link = tree + "/link"
+    let inside = tree + "/inside.txt"
+    let _ = fs.symlink(home, link)
+    let _ = fs.write(inside, "mine")
+
+    let root = tmproot.root_unchecked(tree)
+    match tmpclean.plan_removal(root, tree)
+        Err(_)   => test.assert(false)
+        Ok(plan) =>
+            test.case("the link is in the plan, as a link and not as a directory")
+            test.assert(list.any(plan, e => e.path == link
+                                            and e.kind == TmpEntrySymlink))
+
+            test.case("the directory it points at is not in the plan at all")
+            test.assert(not list.any(plan, e => str.starts_with(e.path, home)))
+
+            test.case("and the plan is exactly the two entries and the tree")
+            test.assert(tmpclean.report_total(tmpclean.remove_planned(root, plan)) == 3)
+
+            test.case("performing it removes the link and the file, nothing more")
+            test.assert(not fs.exists(tree))
+
+            test.case("the outside file is still there, which is the whole point")
+            test.assert(fs.read(outside) == Some("keep me"))
+
+    drop_scratch(home)
+
+// The security property, second half: a path that is SPELT inside the
+// root and RESOLVES outside it is refused — by the planning half, which
+// refuses to produce a plan for it, and by the performing half, which
+// refuses an entry a caller built by hand.
+//
+// CONSTRUCTED: `<tree>/link/victim.txt`, where `<tree>` is a scratch
+// tree, `link` is a symbolic link in it pointing at a second, OUTSIDE
+// scratch tree, and `victim.txt` is a file in that outside tree.  The
+// path passes `tmproot.contains` — it is inside as a string — and the
+// resolved parent is what refuses it.
+@test
+fn test_a_plan_naming_a_path_that_resolves_outside_is_refused() [io, fs]
+    let home = scratch()
+    let victim = home + "/victim.txt"
+    let _ = fs.write(victim, "still here")
+
+    let tree = scratch()
+    let link = tree + "/link"
+    let _ = fs.symlink(home, link)
+
+    let root = tmproot.root_unchecked(tree)
+    let through = link + "/victim.txt"
+
+    test.case("the containment test a lexical check alone would run passes it")
+    test.assert(tmproot.contains(root, through))
+
+    test.case("planning it is refused before anything is looked at")
+    match tmpclean.plan_removal(root, through)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == through)
+
+    test.case("a plan built by hand is refused by the performing half")
+    let forged = [TmpEntry { path: through, kind: TmpEntryFile, depth: 1 }]
+    let rep = tmpclean.remove_planned(root, forged)
+    test.assert(tmpclean.report_total(rep) == 0)
+    test.assert(list.len(rep.failed) == 1)
+
+    test.case("and the refusal is the caller's side of the split")
+    match tmpclean.first_failure(rep)
+        None    => test.assert(false)
+        Some(e) => test.assert(tmproot.is_caller_fault(e))
+
+    test.case("the victim file is untouched")
+    test.assert(fs.read(victim) == Some("still here"))
+
+    drop_scratch(tree)
+    drop_scratch(home)
+
+// The callback shape around an error answer.
+@test
+fn test_a_body_that_answers_an_error_still_removes_the_directory() [io, fs, rand]
+    match tmpdir.with_temp_dir(tmpname.prefixed("tempdir-nv-edge-"), body_answers_an_error)
+        Err(_)     => test.assert(false)
+        Ok(answer) =>
+            test.case("the body's error came back as a VALUE, not as a failure")
+            match answer
+                Ok(_)  => test.assert(false)
+                Err(e) =>
+                    test.case("and the directory it named is already gone")
+                    test.assert(not fs.exists(tmproot.error_path(e)))
+
+// The same shape for files, with the binary edge the module suite only
+// half asserts: three bytes go in, a NUL among them, and three bytes
+// are on disk before the callback returns.
+@test
+fn test_the_file_callback_removes_a_file_the_body_left_a_nul_in() [io, fs, rand]
+    match tmpfile.with_temp_file(tmpname.prefixed("tempdir-nv-edge-"), write_nul_and_report)
+        Err(_)     => test.assert(false)
+        Ok(answer) =>
+            test.case("the body saw all three bytes on disk")
+            match answer
+                Err(e)   => test.assert(tmproot.error_text(e) == "")
+                Ok(path) =>
+                    test.case("and the callback removed the file before answering")
+                    test.assert(not fs.exists(path))
+
+// `plan_complete` is two claims in one answer, and both of its false
+// branches are reachable without a filesystem.
+@test
+fn test_the_completeness_flag_answers_what_the_plan_proves() [io]
+    test.case("an empty plan has no branch that was cut off")
+    test.assert(tmpclean.plan_complete([]))
+
+    test.case("a deepest entry that is a directory is a cut-off branch")
+    let cut = [TmpEntry { path: "/tmp/a", kind: TmpEntryDir, depth: 1 }]
+    test.assert(not tmpclean.plan_complete(cut))
+
+    test.case("and an entry deeper than the one after it breaks the order")
+    let loose = [TmpEntry { path: "/tmp/a/b", kind: TmpEntryFile, depth: 2 },
+                 TmpEntry { path: "/tmp/a", kind: TmpEntryDir, depth: 1 },
+                 TmpEntry { path: "/tmp/a/b/c", kind: TmpEntryFile, depth: 3 }]
+    test.assert(not tmpclean.plan_complete(loose))
+
+    test.case("a deepest entry that is a file is the complete shape")
+    let bottom = [TmpEntry { path: "/tmp/a/b", kind: TmpEntryFile, depth: 2 },
+                  TmpEntry { path: "/tmp/a", kind: TmpEntryDir, depth: 1 }]
+    test.assert(tmpclean.plan_complete(bottom))
+
+// The two renderings, read as strings rather than as non-empty ones.
+@test
+fn test_the_renderings_say_what_the_report_holds() [io]
+    let plan = [TmpEntry { path: "/tmp/x/y", kind: TmpEntryFile, depth: 2 },
+                TmpEntry { path: "/tmp/x", kind: TmpEntryDir, depth: 1 }]
+
+    test.case("the plan renders one line per entry, the kind first")
+    let text = tmpclean.render_plan(plan)
+    test.assert(str.contains(text, "file /tmp/x/y"))
+    test.assert(str.contains(text, "dir /tmp/x"))
+
+    test.case("a clean report counts and claims no failure")
+    let clean = TmpRemoveReport { files: 2, dirs: 1, links: 0, failed: [] }
+    let line = tmpclean.report_line(clean)
+    test.assert(str.contains(line, "2 files, 1 dirs, 0 links"))
+    test.assert(not str.contains(line, "first failure"))
+
+    test.case("and a failed one carries the first thing that did not come off")
+    let broken = TmpRemoveReport { files: 1, dirs: 0, links: 0,
+                                   failed: [TmpFailure { path: "/tmp/x",
+                                                         why: TmpRemoveFailed("/tmp/x") }] }
+    test.assert(str.contains(tmpclean.report_line(broken), "first failure"))
+
+// The token arithmetic: the encoding is a base-32 counter written least
+// significant character first, clamped rather than wrapped.
+@test
+fn test_the_token_encoding_is_a_base_thirty_two_counter_write() [io]
+    test.case("token zero is the first symbol, repeated")
+    test.assert(tmpname.encode_token(0, 6) == "222222")
+
+    test.case("and the counter carries into the next position, not the last")
+    test.assert(tmpname.encode_token(1, 2) == "32")
+    test.assert(tmpname.encode_token(32, 2) == "23")
+
+    test.case("a negative value is clamped rather than wrapped")
+    test.assert(tmpname.encode_token(-1, 2) == "22")
+
+    test.case("a zero or negative length is an empty token")
+    test.assert(str.is_empty(tmpname.encode_token(7, 0)))
+    test.assert(str.is_empty(tmpname.encode_token(7, -3)))
+
+    test.case("a policy with a zero-length token has exactly one name")
+    let bare = TmpNaming { prefix: "", suffix: "", token_len: 0, attempts: 1 }
+    test.assert(tmpname.name_space(bare) == 1)
+    test.assert(str.is_empty(tmpname.candidate(bare, 0)))
+
+    test.case("and a long token saturates instead of wrapping negative")
+    test.assert(tmpname.name_space(tmpname.with_token_len(tmpname.naming(), 20))
+                == 9223372036854775807)
+
+// A root is proved writable by writing in it, not by reading a mode bit.
+@test
+fn test_a_root_is_proved_writable_by_writing_and_not_by_a_mode_read() [io, fs]
+    let dir = scratch()
+
+    test.case("a directory this process owns is a root")
+    match tmproot.root_at(dir)
+        Ok(r)  => test.assert(tmproot.root_path(r) == dir)
+        Err(_) => test.assert(false)
+
+    test.case("one this process may not write in is refused")
+    let _ = fs.set_file_mode(dir, 320)
+    match tmproot.root_at(dir)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == dir)
+
+    test.case("and the refusal is the machine's, not the caller's")
+    match tmproot.root_at(dir)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(not tmproot.is_caller_fault(e))
+
+    test.case("restoring write permission restores the root")
+    let _ = fs.set_file_mode(dir, 448)
+    match tmproot.root_at(dir)
+        Ok(_)  => test.assert(true)
+        Err(_) => test.assert(false)
+
+    drop_scratch(dir)
+
+// `root_make` will not pave over a file, and it does not remake a
+// directory that is already there.
+@test
+fn test_making_a_root_refuses_a_file_in_the_way() [io, fs]
+    let dir = scratch()
+    let file = dir + "/in-the-way"
+    let _ = fs.write(file, "x")
+
+    test.case("a file is not a directory, and root_at says so by path")
+    match tmproot.root_at(file)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == file)
+
+    test.case("root_make refuses it rather than deleting it")
+    match tmproot.root_make(file)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == file)
+
+    test.case("and the file is still there afterwards")
+    test.assert(fs.exists(file))
+
+    test.case("a directory that is already there is answered, not rebuilt")
+    match tmproot.root_make(dir)
+        Ok(r)  => test.assert(tmproot.root_path(r) == dir)
+        Err(_) => test.assert(false)
+
+    drop_scratch(dir)
+
+// A policy whose only possible name is taken runs out of attempts, and
+// says so, for directories and for files alike.
+@test
+fn test_a_run_of_collisions_is_reported_rather_than_retried_forever() [io, fs, rand]
+    let dir = scratch()
+    let root = tmproot.root_unchecked(dir)
+    let taken = dir + "/taken"
+    let _ = fs.mkdir(taken)
+    let stuck = TmpNaming { prefix: "taken", suffix: "", token_len: 0, attempts: 1 }
+
+    test.case("the name this policy can draw is the one already there")
+    test.assert(tmpname.candidate(stuck, 0) == "taken")
+
+    test.case("a directory that cannot be named is exhausted, not silent")
+    match tmpdir.create_dir_in(root, stuck)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == "")
+
+    test.case("a file that cannot be named the same way")
+    match tmpfile.create_file_in(root, stuck)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_text(e) != "")
+
+    test.case("and the exhausted policy left nothing behind but what was there")
+    test.assert(list.len(fs.read_dir(dir)) == 1)
+
+    drop_scratch(dir)
+
+// A named child file is created once: a second call with the same name
+// is an error and not a replacement.
+@test
+fn test_a_named_child_file_is_created_once_and_never_replaces() [io, fs, rand]
+    let dir = scratch()
+    let root = tmproot.root_unchecked(dir)
+
+    match tmpdir.create_dir_in(root, tmpname.prefixed("tempdir-nv-edge-"))
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            let where = tmpdir.dir_path(d)
+            match tmpfile.make_child_file(d, "config.json")
+                Err(_) => test.assert(false)
+                Ok(f)  =>
+                    test.case("the file is where the caller asked for it")
+                    test.assert(tmpfile.file_path(f) == where + "/config.json")
+
+                    test.case("the same name a second time does not replace it")
+                    match tmpfile.make_child_file(d, "config.json")
+                        Ok(_)  => test.assert(false)
+                        Err(_) => test.assert(true)
+
+            test.case("emptying the directory leaves the directory")
+            match tmpclean.empty_tree(root, where)
+                Err(_)  => test.assert(false)
+                Ok(rep) =>
+                    test.assert(tmpclean.report_clean(rep))
+                    test.assert(fs.is_dir(where))
+                    test.assert(list.len(fs.read_dir(where)) == 0)
+
+            test.case("and closing the directory still reports a clean removal")
+            test.assert(tmpdir.close_ok(d))
+
+            test.case("the sweeper lists what this policy could have made")
+            test.assert(list.len(tmpclean.leaked_under(root,
+                        tmpname.prefixed("tempdir-nv-edge-"))) == 0)
+
+    drop_scratch(dir)
+
+// A file created under a root carries that root, and the content goes
+// where the value says it does.
+@test
+fn test_a_created_file_is_written_read_and_persisted_where_it_says() [io, fs, rand]
+    let dir = scratch()
+    let root = tmproot.root_unchecked(dir)
+    let dest = dir + "/kept.json"
+
+    match tmpfile.create_file_in(root, tmpname.prefixed("tempdir-nv-edge-"))
+        Err(_) => test.assert(false)
+        Ok(f)  =>
+            test.case("a fresh file is empty and under the root it carries")
+            test.assert(tmproot.contains(root, tmpfile.file_path(f)))
+            test.assert(fs.size(tmpfile.file_path(f)) == Some(0))
+
+            test.case("write_str then read_str round-trips")
+            test.assert(tmpfile.write_str(f, "hello") == None)
+            match tmpfile.read_str(f)
+                Ok(text) => test.assert(text == "hello")
+                Err(_)   => test.assert(false)
+
+            test.case("the handles are real descriptors, and the caller closes them")
+            match tmpfile.open_read(f)
+                Ok(h)  =>
+                    test.assert(h.fd >= 0)
+                    h.close()
+                Err(_) => test.assert(false)
+            match tmpfile.open_write(f)
+                Ok(h)  =>
+                    test.assert(h.fd >= 0)
+                    h.close()
+                Err(_) => test.assert(false)
+
+            test.case("persist_as MOVES the file to the name it answers")
+            match tmpfile.persist_as(f, dest)
+                Err(_) => test.assert(false)
+                Ok(p)  =>
+                    test.assert(p == dest)
+                    test.assert(fs.read(dest) == Some("hello"))
+                    test.assert(not fs.exists(tmpfile.file_path(f)))
+
+            test.case("and closing the moved file removes nothing")
+            test.assert(tmpfile.close(f) == None)
+            test.assert(fs.exists(dest))
+
+    drop_scratch(dir)
+
+// The durable-replace idiom, run against a real destination: the
+// content lands, and the temporary beside it does not survive.
+@test
+fn test_replacing_atomically_leaves_no_temporary_behind() [io, fs, rand]
+    let dir = scratch()
+    let dest = dir + "/config.json"
+
+    test.case("the replacement answers no fault")
+    test.assert(tmpfile.replace_atomically(dest, "hello") == None)
+
+    test.case("the destination holds the content")
+    test.assert(fs.read(dest) == Some("hello"))
+
+    test.case("and the temporary it went through is gone")
+    test.assert(list.len(fs.read_dir(dir)) == 1)
+
+    test.case("a second replacement over the same destination also lands")
+    test.assert(tmpfile.replace_atomically(dest, "again") == None)
+    test.assert(fs.read(dest) == Some("again"))
+
+    drop_scratch(dir)
+
+// The errors this package can carry but a normal run does not reach
+// still answer a message and a path rather than an empty string.
+@test
+fn test_the_unreachable_and_environmental_errors_still_speak() [io]
+    test.case("a root the environment does not name carries no path")
+    test.assert(tmproot.error_path(tmproot.TmpRootUnset) == "")
+    test.assert(tmproot.error_text(tmproot.TmpRootUnset) != "")
+
+    test.case("the closed-directory variant names the path it is about")
+    let closed = tmproot.TmpAlreadyClosed("/tmp/gone")
+    test.assert(tmproot.error_path(closed) == "/tmp/gone")
+    test.assert(tmproot.error_text(closed) != "")
+
+    test.case("and a bad name is the caller's fault while exhaustion is not")
+    test.assert(tmproot.is_caller_fault(tmproot.TmpBadName("..")))
+    test.assert(not tmproot.is_caller_fault(tmproot.TmpNameExhausted(3)))
+
+// A body for the kept-on-failure shape that answers true: the passing
+// half, where the tree comes down and the answer is empty.
+fn a_body_that_passes(d: tmpdir.TmpDir) -> Bool [fs]
+    let _ = d
+    true
+
+// Every refusal variant, built by hand, answers a sentence and the path
+// it is about — including the variants a green run never raises.
+@test
+fn test_every_refusal_variant_answers_its_own_sentence_and_path() [io]
+    test.case("a path that is not a directory names itself")
+    let kind = tmproot.TmpRootNotDirectory("/tmp/not-a-dir")
+    test.assert(tmproot.error_path(kind) == "/tmp/not-a-dir")
+    test.assert(str.contains(tmproot.error_text(kind), "/tmp/not-a-dir"))
+
+    test.case("a path nothing can be created in names itself")
+    let writable = tmproot.TmpRootNotWritable("/tmp/locked")
+    test.assert(tmproot.error_path(writable) == "/tmp/locked")
+    test.assert(str.contains(tmproot.error_text(writable), "/tmp/locked"))
+
+    test.case("a name that is not one component names the name")
+    let bad = tmproot.TmpBadName("../etc")
+    test.assert(tmproot.error_path(bad) == "../etc")
+    test.assert(str.contains(tmproot.error_text(bad), "../etc"))
+
+    test.case("a containment refusal names the path, not the root")
+    let out = tmproot.TmpOutsideRoot("/tmp", "/etc/passwd")
+    test.assert(tmproot.error_path(out) == "/etc/passwd")
+    test.assert(str.contains(tmproot.error_text(out), "/etc/passwd"))
+
+    test.case("a move that failed names where it came from and where to")
+    let moved = tmproot.TmpPersistFailed("/tmp/from", "/tmp/to")
+    test.assert(tmproot.error_path(moved) == "/tmp/from")
+    test.assert(str.contains(tmproot.error_text(moved), "/tmp/to"))
+
+// The path arithmetic at the spellings a tree never produces: an empty
+// parent, a parent that already ends in a separator, a run of trailing
+// separators, the filesystem root itself, and names with no parent.
+@test
+fn test_the_path_arithmetic_edges_a_tree_never_spells() [io]
+    test.case("an empty root takes a bare name with no separator")
+    test.assert(tmproot.join(tmproot.root_unchecked(""), "x") == "x")
+
+    test.case("a parent that already ends in a separator does not get two")
+    match tmproot.child_path("/tmp/", "x")
+        Ok(p)  => test.assert(p == "/tmp/x")
+        Err(_) => test.assert(false)
+
+    test.case("a run of trailing separators is stripped to none")
+    test.assert(tmproot.base_name("/a//") == "a")
+
+    test.case("the filesystem root contains every absolute path")
+    test.assert(tmproot.contains(tmproot.root_unchecked("/"), "/anything"))
+
+    test.case("a relative path is still not contained by the root")
+    test.assert(not tmproot.contains(tmproot.root_unchecked("/"), "relative"))
+
+    test.case("a climb with nothing to climb out of survives normalisation")
+    test.assert(tmproot.normalise("../x") == "../x")
+
+    test.case("a bare name is its own base name and has no parent")
+    test.assert(tmproot.base_name("file") == "file")
+    test.assert(tmproot.parent_name("file") == "")
+
+    test.case("a name directly under the filesystem root has the root as parent")
+    test.assert(tmproot.parent_name("/file") == "/")
+
+// `root_make` both ways a green run never takes: a path that is not
+// there yet, and a parent that is a file rather than a directory.
+@test
+fn test_a_root_is_made_when_absent_and_refused_under_a_file() [io, fs]
+    let dir = scratch()
+    let fresh = dir + "/made"
+
+    test.case("a missing path is made and answered as a directory")
+    match tmproot.root_make(fresh)
+        Ok(r)  => test.assert(tmproot.root_path(r) == fresh)
+        Err(_) => test.assert(false)
+    test.assert(fs.is_dir(fresh))
+
+    test.case("a parent that is a file cannot be made into a tree")
+    let file = dir + "/in-the-way"
+    let _ = fs.write(file, "x")
+    match tmproot.root_make(file + "/sub")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == file + "/sub")
+
+    test.case("and nothing was created under the file")
+    test.assert(not fs.exists(file + "/sub"))
+
+    drop_scratch(dir)
+
+// The environment-named root: `TMPDIR` is consulted first and wins while
+// it names a directory, and a `TMPDIR` that names nothing falls back
+// rather than failing.  The variable is restored before any assertion
+// runs, so a failure here cannot leak into the tests after it.
+@test
+fn test_the_environment_named_root_is_used_when_it_is_a_directory() [io, fs]
+    let dir = scratch()
+    let before = env.get("TMPDIR") ?? ""
+    let not_a_dir = dir + "/not-a-dir"
+    let _ = fs.write(not_a_dir, "x")
+
+    process.env_set("TMPDIR", dir)
+    let named = tmproot.system_root()
+    process.env_set("TMPDIR", not_a_dir)
+    let fallback = tmproot.system_root()
+    process.env_set("TMPDIR", before)
+
+    test.case("TMPDIR wins over the platform fallback while it is a directory")
+    match named
+        Ok(r)  => test.assert(tmproot.root_path(r) == dir)
+        Err(_) => test.assert(false)
+
+    test.case("a TMPDIR naming something that is not a directory falls back")
+    match fallback
+        Ok(r)  => test.assert(fs.is_dir(tmproot.root_path(r)))
+        Err(_) => test.assert(false)
+
+    drop_scratch(dir)
+
+// The removal edges a normal tree never reaches: a directory named with
+// a trailing separator, a path outside the root, and a hand-built entry
+// whose parent directory is not there.
+@test
+fn test_the_removal_edges_a_normal_tree_never_reaches() [io, fs]
+    let dir = scratch()
+    let root = tmproot.root_unchecked(dir)
+    let _ = fs.write(dir + "/gone-soon.txt", "x")
+
+    test.case("emptying a directory named WITH a trailing separator still works")
+    match tmpclean.empty_tree(root, dir + "/")
+        Ok(rep) => test.assert(tmpclean.report_clean(rep))
+        Err(_)  => test.assert(false)
+    test.assert(fs.is_dir(dir))
+    test.assert(list.len(fs.read_dir(dir)) == 0)
+
+    test.case("emptying a path outside the root is refused before anything is read")
+    match tmpclean.empty_tree(root, "/etc")
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == "/etc")
+
+    test.case("a hand-built entry under a directory that is not there fails")
+    let orphan = dir + "/gone/file.txt"
+    let rep = tmpclean.remove_planned(root, [TmpEntry { path: orphan, kind: TmpEntryFile, depth: 2 }])
+    test.assert(tmpclean.report_total(rep) == 0)
+    test.assert(list.len(rep.failed) == 1)
+    match tmpclean.first_failure(rep)
+        None    => test.assert(false)
+        Some(e) => test.assert(tmproot.error_path(e) == orphan)
+
+    drop_scratch(dir)
+
+// The durable replace when the destination will not take it: a
+// destination that is a non-empty directory, and a destination whose
+// own directory is not there.  Both leave no temporary behind.
+@test
+fn test_the_durable_replace_that_cannot_land_cleans_up_its_temporary() [io, fs, rand]
+    let dir = scratch()
+    let occupied = dir + "/occupied"
+    let _ = fs.mkdir(occupied)
+    let _ = fs.write(occupied + "/keep.txt", "keep")
+
+    test.case("a destination that is a non-empty directory is a refusal, not a delete")
+    match tmpfile.replace_atomically(occupied, "{}")
+        None    => test.assert(false)
+        Some(e) => test.assert(str.starts_with(tmproot.error_path(e), dir + "/"))
+
+    test.case("the directory and what is in it are untouched")
+    test.assert(fs.read(occupied + "/keep.txt") == Some("keep"))
+
+    test.case("and the temporary it wrote was cleaned up rather than left")
+    test.assert(list.len(fs.read_dir(dir)) == 1)
+
+    test.case("a destination whose own directory is missing is the same refusal")
+    let missing = dir + "/missing/config.json"
+    match tmpfile.replace_atomically(missing, "{}")
+        None    => test.assert(false)
+        Some(e) => test.assert(str.starts_with(tmproot.error_path(e), dir + "/missing/"))
+    test.assert(not fs.exists(dir + "/missing"))
+
+    drop_scratch(dir)
+
+// A relative destination resolves against the process's own directory:
+// the temporary is made with no directory part at all, and the file it
+// lands as is removed again by this test.
+@test
+fn test_a_relative_destination_is_written_through_the_current_directory() [io, fs, rand]
+    let rel = "tempdir-nv-relative-"
+              + tmpname.candidate(tmpname.naming(), tmpname.draw_token(tmpname.naming()))
+              + ".txt"
+
+    test.case("the replacement answers no fault")
+    match tmpfile.replace_atomically(rel, "here")
+        Some(_) => test.assert(false)
+        None    => test.assert(true)
+
+    test.case("the destination holds the content")
+    test.assert(fs.read(rel) == Some("here"))
+
+    test.case("and the test removes what it made")
+    test.assert(fs.delete(rel))
+
+// The faults a path that is not a writable file produces, each answered
+// rather than raised.
+@test
+fn test_a_path_that_is_not_a_writable_file_answers_the_fault() [io, fs]
+    let dir = scratch()
+    let root = tmproot.root_unchecked(dir)
+    let sub = dir + "/sub"
+    let _ = fs.mkdir(sub)
+    let ghost_path = dir + "/ghost.txt"
+    let ghost_dest = dir + "/not-there/ghost.txt"
+
+    test.case("writing text where a directory is answers a create fault")
+    let wrong = TmpFile { root: root, path: sub, disposition: TmpRemoveOnClose }
+    match tmpfile.write_str(wrong, "x")
+        None    => test.assert(false)
+        Some(e) => test.assert(tmproot.error_path(e) == sub)
+
+    test.case("writing bytes where a directory is answers the same fault")
+    match tmpfile.write_bytes(wrong, bytes.from_byte_list([1, 2]))
+        None    => test.assert(false)
+        Some(e) => test.assert(tmproot.error_path(e) == sub)
+
+    test.case("reading a path that is not there is a fault and not a panic")
+    let ghost = TmpFile { root: root, path: ghost_path, disposition: TmpRemoveOnClose }
+    match tmpfile.read_str(ghost)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == ghost_path)
+
+    test.case("and so is opening it for either direction")
+    match tmpfile.open_read(ghost)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+    match tmpfile.open_write(wrong)
+        Ok(_)  => test.assert(false)
+        Err(_) => test.assert(true)
+
+    test.case("moving a file into a directory that is not there is refused")
+    match tmpfile.persist_as(ghost, ghost_dest)
+        Ok(_)  => test.assert(false)
+        Err(e) => test.assert(tmproot.error_path(e) == ghost_path)
+
+    test.case("closing a file whose path holds something undeletable reports it")
+    let _ = fs.write(sub + "/inner.txt", "x")
+    match tmpfile.close(wrong)
+        None    => test.assert(false)
+        Some(e) => test.assert(tmproot.error_path(e) == sub)
+
+    drop_scratch(dir)
+
+// The write half of `write_bytes`: a descriptor that opened and then
+// refused the write.  `/dev/full` is the one device a test can name that
+// behaves that way; where the device is absent the call still answers a
+// fault, from the open instead.
+@test
+fn test_a_write_that_the_descriptor_refuses_is_reported() [io, fs]
+    test.case("a write the descriptor refuses is a fault, not a panic")
+    let dev = TmpFile { root: tmproot.root_unchecked("/dev"), path: "/dev/full",
+                        disposition: TmpRemoveOnClose }
+    match tmpfile.write_bytes(dev, bytes.from_byte_list([104, 105]))
+        None    => test.assert(false)
+        Some(e) => test.assert(tmproot.error_path(e) == "/dev/full")
+
+// The child makers, the persist move, and the passing half of the
+// kept-on-failure shape.
+@test
+fn test_the_child_makers_and_the_persist_move_answer_what_they_did() [io, fs, rand]
+    let dir = scratch()
+    let root = tmproot.root_unchecked(dir)
+
+    match tmpdir.create_dir_in(root, tmpname.prefixed("tempdir-nv-children-"))
+        Err(_) => test.assert(false)
+        Ok(d)  =>
+            let where = tmpdir.dir_path(d)
+            let src = where + "/src"
+            let deep = where + "/a/b/c"
+
+            test.case("a named child directory is made, and a second make is an error")
+            match tmpdir.make_child_dir(d, "src")
+                Ok(p)  => test.assert(p == src)
+                Err(_) => test.assert(false)
+            match tmpdir.make_child_dir(d, "src")
+                Ok(_)  => test.assert(false)
+                Err(e) => test.assert(tmproot.error_path(e) == src)
+
+            test.case("a relative path makes every missing component")
+            match tmpdir.make_child_path(d, "a/b/c")
+                Ok(p)  => test.assert(p == deep)
+                Err(_) => test.assert(false)
+            test.assert(fs.is_dir(deep))
+
+            test.case("persisting the directory moves it and keeps it on close")
+            let dest = dir + "/kept"
+            match tmpdir.persist_to(d, dest)
+                Err(_) => test.assert(false)
+                Ok(k)  =>
+                    test.assert(tmpdir.dir_path(k) == dest)
+                    test.assert(tmpdir.keeps(k))
+                    test.assert(fs.is_dir(dest))
+                    test.assert(not fs.exists(where))
+
+    test.case("a passing body under the kept-on-failure shape answers empty")
+    match tmpdir.with_temp_dir_kept_on_failure(tmpname.prefixed("tempdir-nv-pass-"),
+                                               a_body_that_passes)
+        Err(_)   => test.assert(false)
+        Ok(kept) => test.assert(str.is_empty(kept))
+
+    drop_scratch(dir)
+
+// A token length below zero is a policy that answers, not one that
+// crashes: one name in the space, and a name that could have come from
+// it.
+@test
+fn test_a_negative_token_length_is_a_policy_that_answers() [io]
+    let negative = TmpNaming { prefix: "", suffix: "", token_len: -1, attempts: 1 }
+
+    test.case("a negative token length has exactly one possible name")
+    test.assert(tmpname.name_space(negative) == 1)
+
+    test.case("and the empty name is one that could have been drawn from it")
+    test.assert(tmpname.looks_generated(negative, ""))

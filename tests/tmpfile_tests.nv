@@ -1,9 +1,6 @@
 // tmpfile_tests.nv — the flags, and the idiom that is the real reason
 // this module exists outside a test suite.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: tempdir-nv.<module>.<fn>`.
-//
 // THE FLAGS ARE ASSERTED AS A VALUE.  `mktemp(3)`'s deprecation is
 // about two bits — `O_EXCL` and the mode — so this file pins both
 // rather than leaving them in a comment, and `open_flags` is what turns
@@ -29,7 +26,7 @@ fn test_the_default_policy_is_exclusive_and_owner_only() [io]
     test.assert(o.exclusive)
 
     test.case("no truncation, which is meaningless beside exclusive")
-    test.assert(o.truncate == false)
+    test.assert(not o.truncate)
 
     test.case("and mode 0o600 — owner read and write, nobody else")
     test.assert(o.mode == 384)
@@ -62,7 +59,7 @@ fn test_persist_answers_a_new_value_like_a_directorys_does() [io]
     test.assert(tmpfile.keeps(kept))
 
     test.case("and the old one still removes")
-    test.assert(tmpfile.keeps(f) == false)
+    test.assert(not tmpfile.keeps(f))
 
 @test
 fn test_closing_a_kept_file_removes_nothing() [io, fs]

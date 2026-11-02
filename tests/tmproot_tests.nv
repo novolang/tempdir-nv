@@ -1,10 +1,6 @@
 // tmproot_tests.nv — what a root is allowed to contain, and the paths
 // that must not be under one.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: tempdir-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE CASES THAT MATTER ARE THE REFUSALS.  A `contains` that answers
 // true too often is a recursive delete pointed somewhere it was not
 // meant to go, so the table below is mostly paths that look like they
@@ -38,23 +34,23 @@ fn test_a_sibling_sharing_a_prefix_is_not_contained() [io]
     let r = tmproot.root_unchecked("/tmp")
 
     test.case("a sibling directory whose name starts with the root's")
-    test.assert(tmproot.contains(r, "/tmpfoo/data") == false)
+    test.assert(not tmproot.contains(r, "/tmpfoo/data"))
 
     test.case("a sibling file whose name starts with the root's")
-    test.assert(tmproot.contains(r, "/tmp-backup") == false)
+    test.assert(not tmproot.contains(r, "/tmp-backup"))
 
 @test
 fn test_a_path_that_climbs_out_is_not_contained() [io]
     let r = tmproot.root_unchecked("/tmp/fixtures")
 
     test.case("one level out")
-    test.assert(tmproot.contains(r, "/tmp/fixtures/../other") == false)
+    test.assert(not tmproot.contains(r, "/tmp/fixtures/../other"))
 
     test.case("out and back in again IS contained, after normalisation")
     test.assert(tmproot.contains(r, "/tmp/fixtures/a/../b"))
 
     test.case("all the way to the root of the filesystem")
-    test.assert(tmproot.contains(r, "/tmp/fixtures/../../etc/passwd") == false)
+    test.assert(not tmproot.contains(r, "/tmp/fixtures/../../etc/passwd"))
 
 @test
 fn test_a_relative_path_is_never_contained() [io]
@@ -64,10 +60,10 @@ fn test_a_relative_path_is_never_contained() [io]
     let r = tmproot.root_unchecked("/tmp")
 
     test.case("a bare name")
-    test.assert(tmproot.contains(r, "fixture") == false)
+    test.assert(not tmproot.contains(r, "fixture"))
 
     test.case("a name that would be under the root if joined")
-    test.assert(tmproot.contains(r, "tmp/fixture") == false)
+    test.assert(not tmproot.contains(r, "tmp/fixture"))
 
 @test
 fn test_normalise_collapses_what_contains_compares() [io]
@@ -131,7 +127,7 @@ fn test_the_path_components_round_trip() [io]
 
     test.case("and an absolute path is recognised as one")
     test.assert(tmproot.is_absolute("/tmp"))
-    test.assert(tmproot.is_absolute("tmp") == false)
+    test.assert(not tmproot.is_absolute("tmp"))
 
 @test
 fn test_every_error_names_a_path_and_takes_a_side() [io]
@@ -145,7 +141,7 @@ fn test_every_error_names_a_path_and_takes_a_side() [io]
     test.assert(tmproot.is_caller_fault(TmpBadName("..")))
 
     test.case("an unset root is the machine's")
-    test.assert(tmproot.is_caller_fault(TmpRootUnset) == false)
+    test.assert(not tmproot.is_caller_fault(TmpRootUnset))
 
     test.case("and the message carries the path")
     test.assert(str.contains(tmproot.error_text(TmpCreateFailed("/tmp/x")), "/tmp/x"))

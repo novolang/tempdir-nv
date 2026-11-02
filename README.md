@@ -11,12 +11,6 @@ spelled differently: the language has no destructors, so nothing runs at
 the end of a scope and no value can be consumed to stop something
 running.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What it is
 
 A **root** is a directory this package created, or one a caller named on
@@ -77,16 +71,15 @@ fn writes_and_reads_back(d: TmpDir) -> Bool [fs]
 
 fn main() [io, fs, rand]
     // The directory is created, the function runs, and the tree is
-    // removed whether the function returned or panicked.
+    // removed when this call answers — including when the answer the
+    // caller is about to read is an error. A panic inside the body is
+    // the one exit nothing here runs on; see `### Known`.
     match tmpdir.with_temp_dir(tmpname.prefixed("novo-"), writes_and_reads_back)
         Ok(ok) => println("${ok}")
         Err(e) => println(e.message())
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: tempdir-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`.
 
 ## What the package contains
 
@@ -134,11 +127,17 @@ and `tmpclean.remove_tree` when it does not.**
    `TmpFile` carries the `TmpRoot` it was made in, and every removal
    checks. A value built by hand, or one whose path a caller rewrote, is
    refused with `TmpOutsideRoot` naming both the root and the path.
-2. **The root check is textual and does not resolve symbolic links.**
-   `tmproot.contains` normalises both paths and compares. On macOS
-   `/tmp` is itself a symbolic link, so a caller comparing a resolved
-   path against an unresolved root will see them disagree. Link
-   behaviour lives in the walk, which has the directory open anyway.
+2. **`tmproot.contains` is textual; the removal asks a second question.**
+   `contains` normalises both paths and compares them as strings, and it
+   does not resolve symbolic links — on macOS `/tmp` is itself a
+   symbolic link, so a caller comparing a resolved path against an
+   unresolved root will see them disagree. The functions that DELETE
+   then resolve the entry's parent and run the same check on that, so a
+   path written inside the root that goes through a link pointing out of
+   it is refused with `TmpOutsideRoot` rather than unlinked: the planner
+   will not produce a plan for it, and the performer refuses a plan that
+   names one. The link itself — at the final component — is unlinked,
+   which is what removing a link is.
 3. **`persist` answers a new value; it does not cancel anything.** There
    is no destructor to stop, so `tmpdir.persist(d)` returns a `TmpDir`
    whose disposition is `TmpKeepOnClose` and the caller keeps it. A
@@ -150,9 +149,11 @@ and `tmpclean.remove_tree` when it does not.**
    `TmpKeepOnClose` answers a report of zeroes, which is the same answer
    as "it was already gone", and both are true answers to what the
    teardown removed. `tmpdir.close_ok` is the one-line form.
-5. **Closing twice is not an error a caller has to prevent.** The second
-   close reports `TmpAlreadyClosed` rather than silently deleting
-   whatever now lives at that path.
+5. **`close` keeps no record of having run, and the second close reports
+   what it sees.** A `TmpDir` is a root, a path and a disposition; a
+   second close plans an absent path, gets the empty plan (rule 9) and
+   reports zero. `TmpAlreadyClosed` is on the error type for a caller
+   keeping lifetimes of its own, and nothing in this package answers it.
 6. **A removal does not stop at the first failure.** A teardown that
    abandoned the rest of the tree because one file was busy would leak
    far more than it cleaned. `tmpclean.first_failure` is there for a
@@ -226,14 +227,24 @@ argument, and the only atomic creations are `fs.temp_file()` and
 `fs.temp_dir()`, which take neither a prefix nor a root and always use
 the platform temporary directory.
 
-So `tmpfile.create_file` and `tmpdir.create_dir` are implementable over
-the standard library as it stands, by delegating to those two. Every
-constructor that takes a `TmpRoot` or a naming policy needs an
-`fs.open_exclusive(path: Str, mode: Int) -> ?Int` and an
-`fs.mkdir_exclusive(path: Str, mode: Int) -> Bool`, which do not exist
-yet. The interface is published with the signatures it should have: a
-temporary-file package whose named constructors were quietly
-non-atomic would be worse than one that does not build yet.
+Every constructor here is implemented without one, and this is what
+that costs, stated rather than hidden: `fs.exists` then `fs.open_write`
+is two calls, and between them another process can create the name — as
+an ordinary file, or as a symbolic link that `fs.open_write` follows.
+The mode is applied by a third call after the file exists, so there is
+an instant at which a temporary file is not yet `0o600`. The attempt
+loop bounds the first window but does not close it.
+
+One standard-library function closes all three:
+`fs.open_exclusive(path: Str, mode: Int) -> ?Int`, which is
+`open(2)` with `O_CREAT | O_EXCL` and the mode as one step, refusing
+rather than following a link, and the same for directories as
+`fs.mkdir_exclusive(path: Str, mode: Int) -> Bool`. Until they exist,
+the constructors that take a `TmpRoot` or a naming policy are best
+effort — atomic against a second `novo` process, and against an
+adversary only in intention. The `### Known` section of the CHANGELOG
+records this beside the other limits, and the tests assert the loop's
+behaviour rather than the atomicity the platform cannot give them.
 
 ## What is not included
 
@@ -242,7 +253,9 @@ non-atomic would be worse than one that does not build yet.
 - **A recursive delete in the standard library.** This package writes
   the walk; see rule 7 and rule 8.
 - **A function that answers a unique name.** See rule 10.
-- **Resolving symbolic links in the root check.** See rule 2.
+- **Resolving symbolic links in `tmproot.contains`.** It stays the
+  textual predicate; the removal resolves the parent as a second
+  question. See rule 2.
 - **Dependencies.** Everything here is `std.fs`, `std.env` and
   `std.rand` plus path arithmetic over `Str`. A package whose whole
   purpose is to be safe to depend on in a test should not bring
@@ -270,6 +283,7 @@ novo test --isolate tests/tmpdir_tests.nv    # 13 tests: the disposition, close,
 novo test --isolate tests/tmpclean_tests.nv  # 12 tests: the plan, the walk and the report
 novo test --isolate tests/tmproot_tests.nv   # 11 tests: the root and the path arithmetic
 novo test --isolate tests/tmpname_tests.nv   #  9 tests: the policy, the token and the alphabet
+novo test --isolate tests/tempdir_nv_edge_tests.nv  # 25 tests: the edges, the pins and the coverage pass
 ```
 
 The behaviour asserted is tempfile's, and the argument for refusing a
@@ -287,35 +301,24 @@ that a path outside the root is refused before anything runs, and that
 `remove_planned` rechecks the root rather than trusting the plan it was
 handed.
 
-The tests compile today and fail at run, each on the
-`not implemented: tempdir-nv.<module>.<fn>` panic that is its body. That
-is the expected state of an interface release. They turn green one at a
-time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `tmproot.system_root`, `.system_root_or`, `.root_at`, `.root_make`, `.root_unchecked` | no |
-| `tmproot.root_path`, `.join`, `.child_path`, `.contains`, `.normalise` | no |
-| `tmproot.is_absolute`, `.base_name`, `.parent_name` | no |
-| `tmproot.error_text`, `.error_path`, `.is_caller_fault`, `tmproot.TmpError.message` | no |
-| `tmpname.naming`, `.prefixed`, `.with_prefix`, `.with_suffix`, `.with_token_len`, `.with_attempts` | no |
-| `tmpname.candidate`, `.draw_token`, `.encode_token`, `.alphabet`, `.name_space` | no |
-| `tmpname.component_ok`, `.looks_generated` | no |
-| `tmpdir.create_dir`, `.create_dir_in`, `.create_sub_dir`, `.make_child_dir`, `.make_child_path` | no |
-| `tmpdir.dir_path`, `.child`, `.child_at`, `.exists`, `.keeps` | no |
-| `tmpdir.persist`, `.persist_to`, `.close`, `.close_ok` | no |
-| `tmpdir.with_temp_dir`, `.with_temp_dir_io`, `.with_temp_dir_in`, `.with_temp_dir_kept_on_failure` | no |
-| `tmpfile.exclusive_create`, `.with_mode`, `.open_flags` | no |
-| `tmpfile.create_file`, `.create_file_in`, `.create_file_under`, `.make_child_file` | no |
-| `tmpfile.file_path`, `.write_str`, `.write_bytes`, `.read_str`, `.open_read`, `.open_write` | no |
-| `tmpfile.persist`, `.persist_as`, `.close`, `.exists`, `.keeps` | no |
-| `tmpfile.with_temp_file`, `.with_temp_file_io`, `.replace_atomically` | no |
-| `tmpclean.plan_removal`, `.plan_removal_to_depth`, `.plan_complete`, `.default_depth_limit` | no |
-| `tmpclean.remove_planned`, `.remove_tree`, `.empty_tree` | no |
-| `tmpclean.report_clean`, `.report_total`, `.report_line`, `.first_failure`, `.render_plan` | no |
-| `tmpclean.leaked_under` | no |
+`tempdir_nv_edge_tests.nv` is the file the leaves are pinning. It builds
+the containment case for real: a scratch tree, a second scratch tree as
+the outside, and a symbolic link between them, so that
+`<tree>/link/victim.txt` is a path written inside the root that resolves
+outside it. Planning it is refused, a hand-built plan naming it is
+refused with the outside file still on disk, and the walk that meets a
+link records the link and never enters it. The other pin is the callback
+around an error: a `with_temp_dir` body that answers `Err` still has its
+directory removed before the call answers, asserted from the path the
+body named. The rest of the file is the coverage pass — the branches a
+green run leaves dark, from the environment-named root and `root_make`
+making and refusing through the child makers and the refusing half of
+the durable replace — so that the only uncovered lines left under `src/`
+are the eleven no host can reach, each marked `// cov: skip` with its
+reason. That file also cleans up after itself — every scratch root
+comes from `fs.temp_dir()` and is removed through this package's own
+`remove_tree` — so the suite is repeatable rather than one-shot, which
+is why the counts above are the same on the second run as on the first.
 
 ## Licence
 

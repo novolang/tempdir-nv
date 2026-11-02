@@ -1,15 +1,13 @@
 [package]
 name        = "tempdir-nv"
-version     = "0.0.2"
-description = "Temporary files and directories that clean themselves up, in a language with no destructors: a TmpRoot is a directory this package created and may therefore delete, a TmpDir carries its own disposition so `persist` is a value change rather than a cancelled destructor, `close` is total and answers a report, and `with_temp_dir` is the shape that cannot be forgotten.  Removal is planned before it is performed, and a plan that leaves the root is refused.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "Temporary files and directories that clean themselves up, in a language with no destructors: a TmpRoot is a directory this package created and may therefore delete, a TmpDir carries its own disposition so `persist` is a value change rather than a cancelled destructor, `close` is total and answers a report, and `with_temp_dir` is the shape that cannot be forgotten.  Removal is planned before it is performed, and a plan that leaves the root is refused."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+# `experimental` because no program outside this repository has used the
+# package yet, and the tests were written against the signatures rather
+# than by a consumer.
+stability   = "experimental"
 
 # `host`, and the rows are narrow on purpose.
 #
@@ -32,7 +30,7 @@ category    = "testing"
 tags        = ["tempfile", "tempdir", "temporary", "fixture", "testing", "cleanup", "scratch"]
 repository  = "https://github.com/novolang/tempdir-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

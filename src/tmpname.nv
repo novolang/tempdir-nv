@@ -1,8 +1,6 @@
 // tmpname.nv — how a unique name is chosen, and the part of that which
 // is arithmetic.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE NAME AND THE CREATION ARE ONE OPERATION OR THEY ARE A RACE.  The
 // classic temporary-file defect is two steps — pick a name nobody is
 // using, then create it — with another process between them.  Every
@@ -65,7 +63,7 @@ pub struct TmpNaming
 //     println("${tmpname.naming().token_len}")
 // ```
 pub fn naming() -> TmpNaming []
-    todo("tempdir-nv.tmpname.naming")
+    TmpNaming { prefix: "", suffix: "", token_len: 6, attempts: 10 }
 
 // The default policy with a prefix, which is the call almost every
 // program makes.
@@ -77,7 +75,7 @@ pub fn naming() -> TmpNaming []
 //     println(tmpname.prefixed("novo-build").prefix)
 // ```
 pub fn prefixed(prefix: Str) -> TmpNaming []
-    todo("tempdir-nv.tmpname.prefixed")
+    TmpNaming { prefix: prefix, suffix: "", token_len: 6, attempts: 10 }
 
 // The policy with a different prefix.
 //
@@ -88,7 +86,8 @@ pub fn prefixed(prefix: Str) -> TmpNaming []
 //     println(tmpname.with_prefix(tmpname.naming(), "fixture").prefix)
 // ```
 pub fn with_prefix(n: TmpNaming, prefix: Str) -> TmpNaming []
-    todo("tempdir-nv.tmpname.with_prefix")
+    TmpNaming { prefix: prefix, suffix: n.suffix,
+                token_len: n.token_len, attempts: n.attempts }
 
 // The policy with a different suffix.
 //
@@ -99,7 +98,8 @@ pub fn with_prefix(n: TmpNaming, prefix: Str) -> TmpNaming []
 //     println(tmpname.with_suffix(tmpname.naming(), ".json").suffix)
 // ```
 pub fn with_suffix(n: TmpNaming, suffix: Str) -> TmpNaming []
-    todo("tempdir-nv.tmpname.with_suffix")
+    TmpNaming { prefix: n.prefix, suffix: suffix,
+                token_len: n.token_len, attempts: n.attempts }
 
 // The policy with a different token length.
 //
@@ -114,7 +114,12 @@ pub fn with_suffix(n: TmpNaming, suffix: Str) -> TmpNaming []
 //     println("${tmpname.with_token_len(tmpname.naming(), 12).token_len}")
 // ```
 pub fn with_token_len(n: TmpNaming, token_len: Int) -> TmpNaming []
-    todo("tempdir-nv.tmpname.with_token_len")
+    let want = if token_len < 1
+        1
+    else
+        token_len
+    TmpNaming { prefix: n.prefix, suffix: n.suffix,
+                token_len: want, attempts: n.attempts }
 
 // The policy with a different attempt ceiling.
 //
@@ -125,7 +130,8 @@ pub fn with_token_len(n: TmpNaming, token_len: Int) -> TmpNaming []
 //     println("${tmpname.with_attempts(tmpname.naming(), 3).attempts}")
 // ```
 pub fn with_attempts(n: TmpNaming, attempts: Int) -> TmpNaming []
-    todo("tempdir-nv.tmpname.with_attempts")
+    TmpNaming { prefix: n.prefix, suffix: n.suffix,
+                token_len: n.token_len, attempts: attempts }
 
 // The name this policy produces for one token value.
 //
@@ -141,7 +147,10 @@ pub fn with_attempts(n: TmpNaming, attempts: Int) -> TmpNaming []
 //     println(tmpname.candidate(tmpname.prefixed("novo-"), 123456))
 // ```
 pub fn candidate(n: TmpNaming, token: Int) -> Str []
-    todo("tempdir-nv.tmpname.candidate")
+    let p = n.prefix
+    let s = n.suffix
+    let body = encode_token(token, n.token_len)
+    p + body + s
 
 // One token value, drawn.
 //
@@ -157,7 +166,11 @@ pub fn candidate(n: TmpNaming, token: Int) -> Str []
 //     println(tmpname.candidate(tmpname.naming(), t))
 // ```
 pub fn draw_token(n: TmpNaming) -> Int [rand]
-    todo("tempdir-nv.tmpname.draw_token")
+    let space = name_space(n)
+    if space <= 1
+        0
+    else
+        rand.int(space)
 
 // `value` written in this module's alphabet, padded to `length`
 // characters.
@@ -173,7 +186,23 @@ pub fn draw_token(n: TmpNaming) -> Int [rand]
 //     println(tmpname.encode_token(0, 6))
 // ```
 pub fn encode_token(value: Int, length: Int) -> Str []
-    todo("tempdir-nv.tmpname.encode_token")
+    let a = alphabet()
+    let want = if length < 0
+        0
+    else
+        length
+    var v = if value < 0
+        0
+    else
+        value
+    var out = ""
+    var i = 0
+    while i < want
+        let idx = v % 32
+        out = out + str.slice(a, idx, idx + 1)
+        v = (v - idx) / 32
+        i = i + 1
+    out
 
 // The 32 characters a token is written in: `23456789abcdefghijkmnpqrstuvwxyz`.
 //
@@ -189,7 +218,13 @@ pub fn encode_token(value: Int, length: Int) -> Str []
 //     println(tmpname.alphabet())
 // ```
 pub fn alphabet() -> Str []
-    todo("tempdir-nv.tmpname.alphabet")
+    "23456789abcdefghijkmnpqrstuvwxyz"
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// The largest signed 64-bit value, so `name_space` saturates here
+// rather than wrapping into a nonsense count of distinct names.
+const SPACE_MAX: Int = 9223372036854775807
 
 // How many distinct names a policy can produce.
 //
@@ -205,7 +240,18 @@ pub fn alphabet() -> Str []
 //     println("${tmpname.name_space(tmpname.naming())}")
 // ```
 pub fn name_space(n: TmpNaming) -> Int []
-    todo("tempdir-nv.tmpname.name_space")
+    let want = if n.token_len < 0
+        0
+    else
+        n.token_len
+    var total = 1
+    var i = 0
+    while i < want
+        if total > (SPACE_MAX - 31) / 32
+            return SPACE_MAX
+        total = total * 32
+        i = i + 1
+    total
 
 // Whether a string is usable as ONE path component.
 //
@@ -223,7 +269,12 @@ pub fn name_space(n: TmpNaming) -> Int []
 //     println("${ok}")
 // ```
 pub fn component_ok(name: Str) -> Bool []
-    todo("tempdir-nv.tmpname.component_ok")
+    if str.is_empty(name) or name == "." or name == ".."
+        false
+    elif str.contains(name, "/")
+        false
+    else
+        not str.contains(name, str.from_char(0))
 
 // Whether a name looks like one this policy produced.
 //
@@ -242,4 +293,26 @@ pub fn component_ok(name: Str) -> Bool []
 //     println("${mine}")
 // ```
 pub fn looks_generated(n: TmpNaming, name: Str) -> Bool []
-    todo("tempdir-nv.tmpname.looks_generated")
+    let p = n.prefix
+    let s = n.suffix
+    let body = if n.token_len < 0
+        0
+    else
+        n.token_len
+    if not str.starts_with(name, p) or not str.ends_with(name, s)
+        false
+    else
+        let total = str.len(p) + body + str.len(s)
+        if str.len(name) != total
+            false
+        else
+            let a = alphabet()
+            var ok = true
+            var i = str.len(p)
+            let stop = str.len(p) + body
+            while i < stop
+                let ch = str.byte_str_at(name, i) ?? ""
+                if str.len(ch) != 1 or not str.contains(a, ch)
+                    ok = false
+                i = i + 1
+            ok
