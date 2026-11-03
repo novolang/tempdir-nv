@@ -111,6 +111,8 @@ suites under `tests/` (84 tests) pass, the whole directory run and each
   `language/a-join-in-a-match-arm-is-leaked-even-when-the-arm-is-not-taken`,
   and sighted on that filing for this package.
 
+This release requires novo 0.23.0 or later.
+
 ## 0.0.2 — 2026-09-16
 
 README rewritten to the package README style guide
