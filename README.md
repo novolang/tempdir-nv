@@ -66,7 +66,7 @@ fn writes_and_reads_back(d: TmpDir) -> Bool [fs]
     match tmpdir.child(d, "note.txt")
         Err(_) => false
         Ok(p)  =>
-            let _ = fs.write(p, "hello")
+            fs.write(p, "hello")
             fs.read(p) == Some("hello")
 
 fn main() [io, fs, rand]

@@ -5,6 +5,10 @@ All notable changes to tempdir-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-27
+
+The README program calls `fs.write` without a binding; the read that follows checks the file.  No signature of the package changed.
+
 ## 0.1.0 — 2026-10-11
 
 The bodies. Every function under `src/` is implemented over `std.fs`,
