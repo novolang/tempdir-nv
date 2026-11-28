@@ -25,6 +25,9 @@ stability   = "experimental"
 # planning and path arithmetic are `[]` and testable with no disk.
 layer       = "host"
 
+# The package creates and deletes files and directories of the host.
+host_only   = true
+
 category    = "testing"
 
 tags        = ["tempfile", "tempdir", "temporary", "fixture", "testing", "cleanup", "scratch"]
